@@ -2,6 +2,7 @@ package com.builtbymac.ringshield
 
 import android.content.Context
 import android.graphics.SurfaceTexture
+import android.os.SystemClock
 import android.util.Log
 import android.view.TextureView
 import org.webrtc.EglBase
@@ -27,6 +28,17 @@ class TextureViewRenderer(context: Context) : TextureView(context),
     private var onFirstFrame: (() -> Unit)? = null
     private var onResolutionChanged: ((Int, Int) -> Unit)? = null
 
+    // Frame-pacing telemetry (detects bursts, stalls, or out-of-order PTS even when avg fps = 25)
+    private var lastFrameWallNs: Long = 0L
+    private var lastFramePtsNs: Long = Long.MIN_VALUE
+    private var lastSwapWallNs: Long = 0L
+    private val wallDtsMs = FloatArray(100)
+    private val ptsDtsMs = FloatArray(100)
+    private val swapDtsMs = FloatArray(100)
+    private var wallDtCount = 0
+    private var swapDtCount = 0
+    private var ptsBackwardsCount = 0
+
     init {
         surfaceTextureListener = this
         // Opaque TextureView skips per-frame alpha compositing over playing YouTube/HDR video
@@ -43,6 +55,12 @@ class TextureViewRenderer(context: Context) : TextureView(context),
         initialized = true
         hasReceivedWebRtcFrame = false
         firstFrameNotified = false
+        lastFrameWallNs = 0L
+        lastFramePtsNs = Long.MIN_VALUE
+        lastSwapWallNs = 0L
+        wallDtCount = 0
+        swapDtCount = 0
+        ptsBackwardsCount = 0
         this.onFirstFrame = onFirstFrame
         this.onResolutionChanged = onResolutionChanged
 
@@ -60,14 +78,74 @@ class TextureViewRenderer(context: Context) : TextureView(context),
     }
 
     override fun onFrame(frame: VideoFrame) {
+        val nowNs = SystemClock.elapsedRealtimeNanos()
         if (!hasReceivedWebRtcFrame) {
             hasReceivedWebRtcFrame = true
             val w = frame.rotatedWidth
             val h = frame.rotatedHeight
             Log.i(TAG, "First WebRTC video frame received (${w}x${h})")
             onResolutionChanged?.invoke(w, h)
+        } else if (lastFrameWallNs != 0L) {
+            val wallDt = (nowNs - lastFrameWallNs) / 1_000_000f
+            val ptsDt = (frame.timestampNs - lastFramePtsNs) / 1_000_000f
+            if (ptsDt < 0f) ptsBackwardsCount++
+            if (wallDtCount < wallDtsMs.size) {
+                wallDtsMs[wallDtCount] = wallDt
+                ptsDtsMs[wallDtCount] = ptsDt
+                wallDtCount++
+            }
+            if (wallDtCount >= wallDtsMs.size) {
+                logPacingSummary()
+            }
         }
+        lastFrameWallNs = nowNs
+        lastFramePtsNs = frame.timestampNs
         eglRenderer.onFrame(frame)
+    }
+
+    private fun logPacingSummary() {
+        val n = wallDtCount
+        if (n <= 0) return
+        val wSorted = wallDtsMs.copyOf(n).apply { sort() }
+        val pSorted = ptsDtsMs.copyOf(n).apply { sort() }
+        val bursts = wSorted.count { it < 12f }
+        val stalls = wSorted.count { it > 75f }
+        val sn = swapDtCount
+        val swapStr = if (sn > 0) {
+            val sSorted = swapDtsMs.copyOf(sn).apply { sort() }
+            val sBursts = sSorted.count { it < 12f }
+            val sStalls = sSorted.count { it > 75f }
+            "swapDt(min/p50/p95/max)=%.1f/%.1f/%.1f/%.1fms(b=%d,s=%d)".format(
+                sSorted.first(),
+                sSorted[sn / 2],
+                sSorted[(sn * 95 / 100).coerceAtMost(sn - 1)],
+                sSorted.last(),
+                sBursts,
+                sStalls,
+            )
+        } else {
+            "swapDt=none"
+        }
+        Log.i(
+            TAG,
+            "FRAME_PACING n=%d wallDt(min/p50/p95/max)=%.1f/%.1f/%.1f/%.1fms(b=%d,s=%d) ptsBack=%d ptsDt(min/p50/max)=%.1f/%.1f/%.1fms %s".format(
+                n,
+                wSorted.first(),
+                wSorted[n / 2],
+                wSorted[(n * 95 / 100).coerceAtMost(n - 1)],
+                wSorted.last(),
+                bursts,
+                stalls,
+                ptsBackwardsCount,
+                pSorted.first(),
+                pSorted[n / 2],
+                pSorted.last(),
+                swapStr,
+            )
+        )
+        wallDtCount = 0
+        swapDtCount = 0
+        ptsBackwardsCount = 0
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
@@ -94,10 +172,17 @@ class TextureViewRenderer(context: Context) : TextureView(context),
     }
 
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
-        if (hasReceivedWebRtcFrame && !firstFrameNotified) {
-            firstFrameNotified = true
-            Log.i(TAG, "First WebRTC video frame swapped to SurfaceTexture")
-            onFirstFrame?.invoke()
+        if (hasReceivedWebRtcFrame) {
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            if (lastSwapWallNs != 0L && swapDtCount < swapDtsMs.size) {
+                swapDtsMs[swapDtCount++] = (nowNs - lastSwapWallNs) / 1_000_000f
+            }
+            lastSwapWallNs = nowNs
+            if (!firstFrameNotified) {
+                firstFrameNotified = true
+                Log.i(TAG, "First WebRTC video frame swapped to SurfaceTexture")
+                onFirstFrame?.invoke()
+            }
         }
     }
 

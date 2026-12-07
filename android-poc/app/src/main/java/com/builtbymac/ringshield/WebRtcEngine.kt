@@ -16,11 +16,11 @@ import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.PlatformSoftwareVideoDecoderFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
-import org.webrtc.SoftwareVideoDecoderFactory
 import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -80,8 +80,8 @@ class WebRtcEngine(
                 .createInitializationOptions()
         )
         val decoderFactory = if (softwareDecoder) {
-            Log.i(TAG, "Using SoftwareVideoDecoderFactory (fallback mode)")
-            SoftwareVideoDecoderFactory()
+            Log.i(TAG, "Using PlatformSoftwareVideoDecoderFactory (OMX.google.h264.decoder CPU mode, zero NVDEC contention)")
+            PlatformSoftwareVideoDecoderFactory(eglBase.eglBaseContext)
         } else {
             Log.i(TAG, "Using DefaultVideoDecoderFactory (Tegra X1+ HW MediaCodec preferred)")
             DefaultVideoDecoderFactory(eglBase.eglBaseContext)
