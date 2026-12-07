@@ -205,7 +205,8 @@ class WebRtcEngine(
     }
 
     suspend fun applyAnswer(offer: PrewarmedOffer, sdpAnswer: String, stripTwcc: Boolean) {
-        val cleaned = if (stripTwcc) stripTwccFromSdp(sdpAnswer) else sdpAnswer
+        val noTwcc = if (stripTwcc) stripTwccFromSdp(sdpAnswer) else sdpAnswer
+        val cleaned = decoupleAudioSyncFromSdp(noTwcc)
         setRemoteDescriptionSuspend(
             offer.peerConnection,
             SessionDescription(SessionDescription.Type.ANSWER, cleaned)
@@ -291,5 +292,53 @@ class WebRtcEngine(
                 .filter { it.isNotEmpty() }
                 .filterNot { line -> line.contains("rtcp-fb:") && line.contains("transport-cc") }
                 .joinToString("\r\n") + "\r\n"
+
+        /**
+         * Decouples WebRTC's RtpStreamsSynchronizer (A/V lip-sync) by giving the `m=audio`
+         * section a distinct msid stream ID from `m=video`.
+         *
+         * On real Ring `button_press` events, Ring bursts ~800 ms of pre-roll audio while video
+         * sits at ~120 ms; when both share an msid, WebRTC stalls/drops video frames across the
+         * entire session chasing the draining audio jitter buffer — even while doorbell audio is
+         * muted. Audio still plays normally when unmuted, without dragging video pacing.
+         */
+        fun decoupleAudioSyncFromSdp(sdp: String): String {
+            var inAudio = false
+            val out = ArrayList<String>()
+            for (raw in sdp.lineSequence()) {
+                val line = raw.trimEnd('\r')
+                if (line.isEmpty()) continue
+                if (line.startsWith("m=")) {
+                    inAudio = line.startsWith("m=audio")
+                }
+                val rewritten = if (inAudio) {
+                    when {
+                        line.startsWith("a=msid:") -> {
+                            val rest = line.removePrefix("a=msid:").trim()
+                            val parts = rest.split(" ", limit = 2)
+                            if (parts[0].isNotEmpty() && parts[0] != "-") {
+                                if (parts.size == 2) "a=msid:${parts[0]}-audio ${parts[1]}"
+                                else "a=msid:${parts[0]}-audio"
+                            } else line
+                        }
+                        line.startsWith("a=ssrc:") && line.contains(" msid:") -> {
+                            val idx = line.indexOf(" msid:")
+                            val prefix = line.substring(0, idx + 6)
+                            val rest = line.substring(idx + 6).trim()
+                            val parts = rest.split(" ", limit = 2)
+                            if (parts[0].isNotEmpty() && parts[0] != "-") {
+                                if (parts.size == 2) "$prefix${parts[0]}-audio ${parts[1]}"
+                                else "$prefix${parts[0]}-audio"
+                            } else line
+                        }
+                        else -> line
+                    }
+                } else {
+                    line
+                }
+                out.add(rewritten)
+            }
+            return out.joinToString("\r\n") + "\r\n"
+        }
     }
 }
