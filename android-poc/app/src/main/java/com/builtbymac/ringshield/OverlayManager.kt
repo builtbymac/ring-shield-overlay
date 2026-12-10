@@ -257,6 +257,7 @@ class OverlayManager(private val context: Context) {
             init(
                 eglContext = eglContext,
                 inpaintWatermarks = cfg.cropRingWatermark,
+                smoothKeyframes = cfg.smoothKeyframes,
                 onFirstFrame = {
                     mainHandler.post {
                         if (hostWindow === host && !isHiding) {

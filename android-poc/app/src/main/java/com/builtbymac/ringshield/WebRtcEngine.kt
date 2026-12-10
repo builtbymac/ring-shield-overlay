@@ -5,6 +5,8 @@ import android.media.AudioAttributes
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
@@ -24,6 +26,8 @@ import org.webrtc.SessionDescription
 import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 data class PrewarmedOffer(
     val peerConnection: PeerConnection,
@@ -45,6 +49,7 @@ class WebRtcEngine(
     private val context: Context,
     private val softwareDecoder: Boolean,
     private val minPlayoutDelayMs: Int = 350,
+    private val fixDecodeTime: Boolean = true,
 ) {
     val eglBase: EglBase = EglBase.create()
     private val audioDeviceModule = JavaAudioDeviceModule.builder(context)
@@ -65,6 +70,17 @@ class WebRtcEngine(
 
     private val factory: PeerConnectionFactory
 
+    /**
+     * All PeerConnection create / negotiate / close work runs on this one background thread
+     * (the AppRTC pattern), never on the Android main thread. `PeerConnection.close()` and
+     * `dispose()` block until the transports and the MediaCodec decoder are torn down, which
+     * takes hundreds of ms on the Shield. On the main thread that stalled the TextureView
+     * compositor, so the live picture froze at every 24 s keep-alive rollover. One thread also
+     * keeps create and close strictly ordered, and the factory is disposed only after every close.
+     */
+    private val controlExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "webrtc-control") }
+    private val controlDispatcher = controlExecutor.asCoroutineDispatcher()
+
     init {
         val fieldTrials = if (minPlayoutDelayMs > 0) {
             val maxMs = maxOf(minPlayoutDelayMs + 500, 1000)
@@ -82,6 +98,12 @@ class WebRtcEngine(
         val decoderFactory = if (softwareDecoder) {
             Log.i(TAG, "Using PlatformSoftwareVideoDecoderFactory (OMX.google.h264.decoder CPU mode, zero NVDEC contention)")
             PlatformSoftwareVideoDecoderFactory(eglBase.eglBaseContext)
+        } else if (fixDecodeTime) {
+            // Stock AndroidVideoDecoder misreports decode time once the Shield's decoder swallows a
+            // frame, and WebRTC then drops ~95% of frames (~1 fps sessions); see
+            // org.webrtc.TrueDecodeTimeVideoDecoderFactory.
+            Log.i(TAG, "Using HW MediaCodec with per-frame decode timing (fixDecodeTime)")
+            org.webrtc.TrueDecodeTimeVideoDecoderFactory.createDefault(eglBase.eglBaseContext)
         } else {
             Log.i(TAG, "Using DefaultVideoDecoderFactory (Tegra X1+ HW MediaCodec preferred)")
             DefaultVideoDecoderFactory(eglBase.eglBaseContext)
@@ -97,7 +119,10 @@ class WebRtcEngine(
      * gathering (resolves early once a server-reflexive `srflx` candidate is gathered,
      * or at `iceGatherBudgetMs`, rather than waiting 3 seconds for ICE completion).
      */
-    suspend fun prepareOffer(cfg: PocConfig): PrewarmedOffer {
+    suspend fun prepareOffer(cfg: PocConfig): PrewarmedOffer =
+        withContext(controlDispatcher) { prepareOfferOnControlThread(cfg) }
+
+    private suspend fun prepareOfferOnControlThread(cfg: PocConfig): PrewarmedOffer {
         val videoTrackDeferred = CompletableDeferred<VideoTrack>()
         val audioTrackDeferred = CompletableDeferred<AudioTrack>()
         val iceConnectedDeferred = CompletableDeferred<Long>()
@@ -204,7 +229,7 @@ class WebRtcEngine(
         )
     }
 
-    suspend fun applyAnswer(offer: PrewarmedOffer, sdpAnswer: String, stripTwcc: Boolean) {
+    suspend fun applyAnswer(offer: PrewarmedOffer, sdpAnswer: String, stripTwcc: Boolean) = withContext(controlDispatcher) {
         val noTwcc = if (stripTwcc) stripTwccFromSdp(sdpAnswer) else sdpAnswer
         val cleaned = decoupleAudioSyncFromSdp(noTwcc)
         setRemoteDescriptionSuspend(
@@ -226,16 +251,33 @@ class WebRtcEngine(
         Log.i(TAG, "Doorbell WebRTC audio playout -> ${if (enabled) "ENABLED (vol=5.0x)" else "MUTED"}")
     }
 
+    /** Closes the PeerConnection asynchronously on the control thread; returns immediately. */
     fun closeOffer(offer: PrewarmedOffer?) {
         if (offer == null) return
-        runCatching { offer.peerConnection.close() }
-        runCatching { offer.peerConnection.dispose() }
+        runCatching {
+            controlExecutor.execute {
+                val t0 = SystemClock.elapsedRealtime()
+                runCatching { offer.peerConnection.close() }
+                runCatching { offer.peerConnection.dispose() }
+                Log.d(TAG, "PeerConnection closed off the main thread in ${SystemClock.elapsedRealtime() - t0} ms")
+            }
+        }.onFailure { Log.w(TAG, "closeOffer after release: ${it.message}") }
     }
 
     fun release() {
-        runCatching { factory.dispose() }
-        runCatching { audioDeviceModule.release() }
-        runCatching { eglBase.release() }
+        // Queued behind any pending closes so the factory outlives every PeerConnection.
+        runCatching {
+            controlExecutor.execute {
+                // PeerConnections closed above handed their hardware decoders to a background
+                // releaser; they share eglBase, so let them finish first.
+                org.webrtc.TrueDecodeTimeVideoDecoderFactory.awaitPendingReleases(2_000L)
+                runCatching { factory.dispose() }
+                runCatching { audioDeviceModule.release() }
+                runCatching { eglBase.release() }
+            }
+        }
+        controlExecutor.shutdown()
+        runCatching { controlExecutor.awaitTermination(3, TimeUnit.SECONDS) }
     }
 
     private suspend fun createOfferSuspend(pc: PeerConnection): SessionDescription {

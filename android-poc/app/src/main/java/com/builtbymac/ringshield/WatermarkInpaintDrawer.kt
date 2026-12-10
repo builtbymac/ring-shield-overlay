@@ -121,6 +121,27 @@ object WatermarkInpaintDrawerFactory {
             INPAINT_FRAGMENT_SHADER,
             callbacks,
         ) {
+            // Unbind the program after each draw. GlGenericDrawer leaves it bound but unbinds the
+            // video texture, so EglRenderer's glClear at the start of the next frame makes NVIDIA's
+            // driver re-validate this large shader for that state and compile a second variant:
+            // 0.5-0.6 s with a cold shader cache, which stalled the doorbell video right after its
+            // first frame (simpleperf on the Shield, 10 Dec 2026: glClear -> __glGF100Validate ->
+            // __glGF100CompileFragmentProgram). With no program bound, a clear validates nothing.
+            override fun drawOes(oesTextureId: Int, texMatrix: FloatArray, frameWidth: Int, frameHeight: Int, viewportX: Int, viewportY: Int, viewportWidth: Int, viewportHeight: Int) {
+                super.drawOes(oesTextureId, texMatrix, frameWidth, frameHeight, viewportX, viewportY, viewportWidth, viewportHeight)
+                GLES20.glUseProgram(0)
+            }
+
+            override fun drawRgb(textureId: Int, texMatrix: FloatArray, frameWidth: Int, frameHeight: Int, viewportX: Int, viewportY: Int, viewportWidth: Int, viewportHeight: Int) {
+                super.drawRgb(textureId, texMatrix, frameWidth, frameHeight, viewportX, viewportY, viewportWidth, viewportHeight)
+                GLES20.glUseProgram(0)
+            }
+
+            override fun drawYuv(yuvTextures: IntArray, texMatrix: FloatArray, frameWidth: Int, frameHeight: Int, viewportX: Int, viewportY: Int, viewportWidth: Int, viewportHeight: Int) {
+                super.drawYuv(yuvTextures, texMatrix, frameWidth, frameHeight, viewportX, viewportY, viewportWidth, viewportHeight)
+                GLES20.glUseProgram(0)
+            }
+
             override fun release() {
                 if (texIds[0] != 0) {
                     runCatching { GLES20.glDeleteTextures(3, texIds, 0) }

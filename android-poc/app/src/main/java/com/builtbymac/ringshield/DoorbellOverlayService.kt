@@ -41,6 +41,7 @@ class DoorbellOverlayService : Service() {
     private var prewarmExpiryJob: Job? = null
     private var activeSessionJob: Job? = null
     private var rolloverJob: Job? = null
+    private var statsJob: Job? = null
 
     private var prewarmedOffer: PrewarmedOffer? = null
     private var activeOffer: PrewarmedOffer? = null
@@ -49,9 +50,23 @@ class DoorbellOverlayService : Service() {
     private var isDoorbellAudioEnabled: Boolean = false
     private var activeRenderer: TextureViewRenderer? = null
     private var activeSessionUrl: String? = null
+    /** elapsedRealtime() when the live WHEP session was requested from Ring; 0 when none. */
+    private var activeSessionStartedMonoMs: Long = 0L
+    /** elapsedRealtime() when the live session's video went on screen; 0 when none. */
+    private var activeSessionShownMonoMs: Long = 0L
     private var activeDeviceId: String? = null
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** One offscreen frame through the real video path now, so the first doorbell frame isn't slow; see RenderPathWarmup. */
+    private fun warmUpVideoPath() {
+        if (cfg.softwareDecoder) return
+        val ctx = applicationContext
+        val egl = webrtc.eglBase.eglBaseContext
+        val watermark = cfg.cropRingWatermark
+        val smooth = cfg.smoothKeyframes
+        Thread({ RenderPathWarmup.run(ctx, egl, watermark, smooth) }, "video-path-warmup").start()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -61,7 +76,8 @@ class DoorbellOverlayService : Service() {
         cfg = ConfigStore.load(this)
         latencyLogger = LatencyLogger(this)
         overlayManager = OverlayManager(this)
-        webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs)
+        webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs, cfg.fixDecodeTime)
+        warmUpVideoPath()
         relay = RelayClient(
             cfg = cfg,
             onEvent = { ev -> scope.launch { handleRelayEvent(ev) } },
@@ -120,11 +136,18 @@ class DoorbellOverlayService : Service() {
         val prev = cfg
         cfg = ConfigStore.load(this)
         Log.i(TAG, "Reloaded config.json (corner=${cfg.corner}, size=${cfg.overlayWidthPx}x${cfg.overlayHeightPx}, dur=${cfg.overlayDurationSec}s, crop=${cfg.cropRingWatermark}, dot=${cfg.showLiveDot}, bar=${cfg.showCountdownBar}, delay=${cfg.minPlayoutDelayMs}ms)")
-        if (prev.softwareDecoder != cfg.softwareDecoder || prev.minPlayoutDelayMs != cfg.minPlayoutDelayMs) {
+        val engineChanged = prev.softwareDecoder != cfg.softwareDecoder ||
+            prev.minPlayoutDelayMs != cfg.minPlayoutDelayMs ||
+            prev.fixDecodeTime != cfg.fixDecodeTime
+        if (engineChanged) {
             stopActiveStream()
             clearPrewarm()
             webrtc.release()
-            webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs)
+            webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs, cfg.fixDecodeTime)
+        }
+        val drawerChanged = cfg.cropRingWatermark != prev.cropRingWatermark || cfg.smoothKeyframes != prev.smoothKeyframes
+        if (engineChanged || drawerChanged) {
+            warmUpVideoPath()
         }
     }
 
@@ -289,6 +312,7 @@ class DoorbellOverlayService : Service() {
                     keepAliveUntilDismissed = keepAliveUntilDismissed,
                     onFirstFrameVisible = {
                         val now = SystemClock.elapsedRealtime()
+                        if (activeSessionShownMonoMs == 0L) activeSessionShownMonoMs = now
                         if (trial.firstFrameMonoMs == null) {
                             trial.firstFrameMonoMs = now
                             trial.overlayVisibleMonoMs = now
@@ -342,6 +366,7 @@ class DoorbellOverlayService : Service() {
                 trial.whepAnswerMonoMs = SystemClock.elapsedRealtime()
                 trial.ringServerRttMs = answer.ringRttMs
                 activeSessionUrl = answer.sessionUrl
+                activeSessionStartedMonoMs = trial.whepSentMonoMs ?: SystemClock.elapsedRealtime()
 
                 webrtc.applyAnswer(offer, answer.sdpAnswer, cfg.stripTwcc)
 
@@ -374,6 +399,7 @@ class DoorbellOverlayService : Service() {
                 if (overlayManager.isKeepAlive) {
                     armSeamlessRollover(deviceId)
                 }
+                startStatsSampler()
 
                 // Log detailed inbound-rtp jitter/freeze/loss stats every 4 s for diagnostics
                 repeat(5) { sampleIdx ->
@@ -424,24 +450,74 @@ class DoorbellOverlayService : Service() {
     }
 
     /**
-     * Ring battery doorbells cap individual WHEP sessions at 30 s.
-     * When the user has chosen to keep watching (on-demand or expanded to fullscreen),
-     * silently open a replacement WHEP session every 24 s in the background and hot-swap
-     * the VideoSink on the first decoded frame so playback continues seamlessly until Back!
+     * Ring stops sending video ~21-22 s into each WHEP session (ICE then drops at ~27 s), measured on
+     * the Shield on 10 Dec 2026. When the user has chosen to keep watching (on-demand or expanded to fullscreen),
+     * silently open a replacement WHEP session in the background and hot-swap the VideoSink once
+     * it plays steadily, so playback continues seamlessly until Back.
+     *
+     * Steadily, not on its first frame: every new session starts with a burst that WebRTC thins out
+     * (it dropped 14-50 frames in the first 2 s of each), and swapping straight in put 170-330 ms
+     * gaps on screen just after each swap (screen recording on the Shield, 10 Dec 2026), while the
+     * old session was still playing smoothly. See [NewSessionSettleProbe] for when it swaps.
+     *
+     * The replacement is requested `cfg.rolloverAfterMs` (default 15 s) after the *current session*
+     * was requested, not after keep-alive was armed, so the new session's first frame (~2-3 s later)
+     * arrives before Ring cuts the old one off. It also fires straight away if the live picture stalls,
+     * or if Ring delivered a choppy session (~1 fps, seen in about 1 in 7 sessions): the next session
+     * is normally smooth. At most [MAX_EARLY_ROLLOVERS_IN_A_ROW] early swaps happen back to back. A failed attempt is retried within
+     * seconds instead of waiting another full cycle with a dead session on screen.
      */
     private fun armSeamlessRollover(deviceId: String) {
         if (rolloverJob?.isActive == true) return
         rolloverJob = scope.launch {
+            var consecutiveFailures = 0
+            var earlyRolloversInARow = 0
             while (overlayManager.isShowing && overlayManager.isKeepAlive) {
-                delay(24_000L)
-                if (!overlayManager.isShowing || !overlayManager.isKeepAlive) break
+                // Wait until the live session is due for replacement, or its video has stalled or is choppy.
+                var stalledForMs = 0L
+                var lowFpsFrames = -1
+                while (true) {
+                    delay(ROLLOVER_POLL_MS)
+                    if (!overlayManager.isShowing || !overlayManager.isKeepAlive) return@launch
+                    val startedAt = activeSessionStartedMonoMs
+                    val current = activeRenderer
+                    if (startedAt == 0L || current == null) continue
+                    val now = SystemClock.elapsedRealtime()
+                    val age = now - startedAt
+                    if (age >= cfg.rolloverAfterMs) break
+                    val lastFrame = current.lastFrameMonoMs
+                    if (age >= STALL_MIN_SESSION_AGE_MS && lastFrame != 0L && now - lastFrame >= STALL_ROLLOVER_MS) {
+                        stalledForMs = now - lastFrame
+                        break
+                    }
+                    val shownAt = activeSessionShownMonoMs
+                    if (earlyRolloversInARow < MAX_EARLY_ROLLOVERS_IN_A_ROW &&
+                        shownAt != 0L && now - shownAt >= LOW_FPS_MIN_ON_SCREEN_MS &&
+                        age < cfg.rolloverAfterMs - LOW_FPS_WINDOW_MS
+                    ) {
+                        val frames = current.frameCountSince(now - LOW_FPS_WINDOW_MS)
+                        if (frames < LOW_FPS_MIN_FRAMES) {
+                            lowFpsFrames = frames
+                            break
+                        }
+                    }
+                }
                 val renderer = activeRenderer ?: break
+                val early = stalledForMs > 0L || lowFpsFrames >= 0
 
-                Log.i(TAG, "Keep-alive active: preparing seamless background WHEP rollover...")
+                if (stalledForMs > 0L) {
+                    Log.w(TAG, "Live video stalled for $stalledForMs ms: rolling over to a new WHEP session now")
+                } else if (lowFpsFrames >= 0) {
+                    Log.w(TAG, "LOW_FPS session: $lowFpsFrames frames in ${LOW_FPS_WINDOW_MS} ms: rolling over to a new WHEP session now")
+                } else {
+                    Log.i(TAG, "Keep-alive active: preparing seamless background WHEP rollover...")
+                }
+                val rolloverT0 = SystemClock.elapsedRealtime()
                 var nextOffer: PrewarmedOffer? = null
                 var nextSessionUrl: String? = null
                 try {
                     nextOffer = webrtc.prepareOffer(cfg)
+                    val whepSentAt = SystemClock.elapsedRealtime()
                     val answer = relay.startWhep(deviceId, nextOffer.sdpOffer)
                     nextSessionUrl = answer.sessionUrl
                     webrtc.applyAnswer(nextOffer, answer.sdpAnswer, cfg.stripTwcc)
@@ -450,12 +526,12 @@ class DoorbellOverlayService : Service() {
                     val nextAudioTrack = if (cfg.includeAudioTransceiver) {
                         kotlinx.coroutines.withTimeoutOrNull(1_500L) { nextOffer.audioTrackDeferred.await() }
                     } else null
-                    val firstFrameReady = kotlinx.coroutines.CompletableDeferred<Unit>()
-                    val probeSink = org.webrtc.VideoSink { _ -> firstFrameReady.complete(Unit) }
+                    val probeSink = NewSessionSettleProbe()
                     withContext(Dispatchers.Main.immediate) {
                         nextTrack.addSink(probeSink)
                     }
-                    withTimeout(8_000L) { firstFrameReady.await() }
+                    withTimeout(8_000L) { probeSink.firstFrame.await() }
+                    val swapReason = if (early) "early rollover" else waitForSteadyNewSession(probeSink, renderer)
 
                     // Atomic hot-swap onto the existing TextureViewRenderer with zero black screen!
                     val oldTrack = activeVideoTrack
@@ -463,35 +539,134 @@ class DoorbellOverlayService : Service() {
                     val oldOffer = activeOffer
                     val oldSessionUrl = activeSessionUrl
 
-                    withContext(Dispatchers.Main.immediate) {
-                        if (!overlayManager.isShowing) {
+                    val swapped = withContext(Dispatchers.Main.immediate) {
+                        if (!overlayManager.isShowing || activeRenderer !== renderer) {
+                            // Overlay went away meanwhile; stopActiveStream() already closed the old session.
                             nextTrack.removeSink(probeSink)
                             webrtc.closeOffer(nextOffer)
                             nextSessionUrl?.let { scope.launch { relay.stopWhep(it) } }
-                            return@withContext
+                            return@withContext false
                         }
                         oldTrack?.let { runCatching { it.removeSink(renderer) } }
                         oldAudio?.let { runCatching { it.setEnabled(false) } }
                         nextTrack.removeSink(probeSink)
                         nextTrack.addSink(renderer)
+                        renderer.onStreamSwitched()
                         activeVideoTrack = nextTrack
                         activeAudioTrack = nextAudioTrack
                         webrtc.setDoorbellAudioEnabled(nextAudioTrack, isDoorbellAudioEnabled)
                         activeOffer = nextOffer
                         activeSessionUrl = nextSessionUrl
+                        activeSessionStartedMonoMs = whepSentAt
+                        activeSessionShownMonoMs = SystemClock.elapsedRealtime()
+                        true
                     }
+                    if (!swapped) break
 
+                    // Old PeerConnection is torn down on the WebRTC control thread, not here.
                     webrtc.closeOffer(oldOffer)
                     if (oldSessionUrl != null) {
                         scope.launch { relay.stopWhep(oldSessionUrl) }
                     }
-                    Log.i(TAG, "Seamless WHEP rollover complete — continuous live viewing active")
+                    consecutiveFailures = 0
+                    earlyRolloversInARow = if (early) earlyRolloversInARow + 1 else 0
+                    Log.i(TAG, "Seamless WHEP rollover complete in ${SystemClock.elapsedRealtime() - rolloverT0} ms — continuous live viewing active (swapped: $swapReason)")
                 } catch (ex: Throwable) {
-                    Log.w(TAG, "Background WHEP rollover failed: ${ex.message}")
                     webrtc.closeOffer(nextOffer)
                     nextSessionUrl?.let { scope.launch { relay.stopWhep(it) } }
-                    delay(2_000L)
+                    // Job cancelled (overlay dismissed): clean up above, then stop. Timeouts are failures.
+                    if (ex is kotlinx.coroutines.CancellationException &&
+                        ex !is kotlinx.coroutines.TimeoutCancellationException
+                    ) throw ex
+                    consecutiveFailures++
+                    Log.w(TAG, "Background WHEP rollover failed (attempt $consecutiveFailures): ${ex.message}")
+                    // The current session is already due, so retry soon rather than after a full cycle.
+                    delay((1_000L shl (consecutiveFailures - 1).coerceAtMost(3)).coerceAtMost(8_000L))
                 }
+            }
+        }
+    }
+
+    /**
+     * Waits until the new session plays steadily before it replaces the old one, but never so long
+     * that the old one freezes on screen. Returns why it stopped waiting, for the log.
+     */
+    private suspend fun waitForSteadyNewSession(probe: NewSessionSettleProbe, oldRenderer: TextureViewRenderer): String {
+        val waitStart = SystemClock.elapsedRealtime()
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            val settledAfter = probe.settledAfterMs(now)
+            if (settledAfter >= 0) return "new session steady after $settledAfter ms"
+            val oldLast = oldRenderer.lastFrameMonoMs
+            if (oldLast != 0L && now - oldLast >= SWAP_OLD_STALLED_MS) return "old session stalled"
+            val oldAge = now - activeSessionStartedMonoMs
+            if (oldAge >= SWAP_DEADLINE_SESSION_AGE_MS) return "old session $oldAge ms old"
+            if (now - waitStart >= SWAP_MAX_SETTLE_WAIT_MS) return "waited ${now - waitStart} ms"
+            if (!overlayManager.isShowing) return "overlay closed"
+            delay(SWAP_POLL_MS)
+        }
+    }
+
+    /**
+     * Every 2 s, logs what the *current* session's video receiver did since the last sample:
+     * frames received from Ring vs decoded vs dropped, keyframes, packets, loss and recovery requests.
+     * Tells a session that Ring sends slowly apart from one the Shield receives but fails to decode.
+     */
+    private fun startStatsSampler() {
+        if (statsJob?.isActive == true) return
+        statsJob = scope.launch {
+            var sampledOffer: PrewarmedOffer? = null
+            var sessionNo = 0
+            var prev: Map<String, Double> = emptyMap()
+            val keys = listOf(
+                "framesReceived", "framesDecoded", "framesDropped", "keyFramesDecoded", "packetsReceived",
+                "packetsLost", "nackCount", "pliCount", "firCount", "freezeCount", "jitterBufferDelay",
+                "jitterBufferEmittedCount", "totalDecodeTime", "bytesReceived",
+            )
+            while (overlayManager.isShowing) {
+                delay(2_000L)
+                val offer = activeOffer ?: continue
+                if (offer !== sampledOffer) {
+                    sampledOffer = offer
+                    sessionNo++
+                    prev = emptyMap()
+                }
+                val thisSession = sessionNo
+                val startedAt = activeSessionStartedMonoMs
+                val result = kotlinx.coroutines.CompletableDeferred<Pair<Map<String, Double>, String>?>()
+                runCatching {
+                    offer.peerConnection.getStats { report ->
+                        val video = report.statsMap.values.firstOrNull {
+                            it.type == "inbound-rtp" && it.members["kind"] == "video"
+                        }
+                        if (video == null) {
+                            result.complete(null)
+                        } else {
+                            val nums = keys.associateWith { k -> (video.members[k] as? Number)?.toDouble() ?: 0.0 }
+                            val codec = (video.members["codecId"] as? String)?.let { report.statsMap[it] }
+                            val desc = "${video.members["frameWidth"]}x${video.members["frameHeight"]} " +
+                                "fps=${video.members["framesPerSecond"]} impl=${video.members["decoderImplementation"]} " +
+                                "codec=${codec?.members?.get("mimeType")} fmtp=${codec?.members?.get("sdpFmtpLine")}"
+                            result.complete(nums to desc)
+                        }
+                    }
+                }.onFailure { result.complete(null) }
+                val (nums, desc) = kotlinx.coroutines.withTimeoutOrNull(1_500L) { result.await() } ?: continue
+                if (activeOffer !== offer) continue
+                fun d(k: String) = (nums[k] ?: 0.0) - (prev[k] ?: 0.0)
+                val jbMs = if (d("jitterBufferEmittedCount") > 0) d("jitterBufferDelay") / d("jitterBufferEmittedCount") * 1000 else 0.0
+                val decMs = if (d("framesDecoded") > 0) d("totalDecodeTime") / d("framesDecoded") * 1000 else 0.0
+                val age = if (startedAt != 0L) (SystemClock.elapsedRealtime() - startedAt) / 1000.0 else -1.0
+                Log.i(
+                    TAG,
+                    "RTC_SAMPLE sess=%d age=%.1fs 2s: recv=%.0f dec=%.0f drop=%.0f key=%.0f pkts=%.0f kB=%.0f lost=%.0f nack=%.0f pli=%.0f fir=%.0f freezes=%.0f jb=%.0fms decT=%.1fms | %s".format(
+                        thisSession, age, d("framesReceived"), d("framesDecoded"), d("framesDropped"),
+                        d("keyFramesDecoded"), d("packetsReceived"), d("bytesReceived") / 1000, d("packetsLost"),
+                        d("nackCount"), d("pliCount"), d("firCount"), d("freezeCount"), jbMs, decMs,
+                        if (prev.isEmpty()) desc else "",
+                    )
+                )
+                prev = nums
             }
         }
     }
@@ -512,7 +687,11 @@ class DoorbellOverlayService : Service() {
     private fun stopActiveStream() {
         rolloverJob?.cancel()
         rolloverJob = null
+        statsJob?.cancel()
+        statsJob = null
         activeDeviceId = null
+        activeSessionStartedMonoMs = 0L
+        activeSessionShownMonoMs = 0L
 
         val wasAudioEnabled = isDoorbellAudioEnabled
         isDoorbellAudioEnabled = false
@@ -633,6 +812,26 @@ class DoorbellOverlayService : Service() {
         private const val TAG = "DoorbellOverlayService"
         private const val CHANNEL_ID = "ring_shield_listener"
         private const val NOTIFICATION_ID = 1001
+
+        /** Roll over at once if no video frame has arrived for this long. */
+        private const val STALL_ROLLOVER_MS = 1_500L
+        /** Ignore stalls in a session's first seconds (a doorbell waking up streams sparse frames). */
+        private const val STALL_MIN_SESSION_AGE_MS = 10_000L
+        private const val ROLLOVER_POLL_MS = 250L
+        /** A session showing fewer than this many frames in the window is choppy (Ring sends 25 fps). */
+        private const val LOW_FPS_MIN_FRAMES = 15
+        private const val LOW_FPS_WINDOW_MS = 3_000L
+        /** Judge a session's frame rate only after it has been on screen this long (skips doorbell warm-up). */
+        private const val LOW_FPS_MIN_ON_SCREEN_MS = 4_000L
+        /** Cap on back-to-back early (stall / choppy) swaps before falling back to the normal schedule. */
+        private const val MAX_EARLY_ROLLOVERS_IN_A_ROW = 2
+        /** Swap to the new session anyway once the old one shows no frame for this long... */
+        private const val SWAP_OLD_STALLED_MS = 250L
+        /** ...or once the old session is this old (Ring stops sending at ~21 s)... */
+        private const val SWAP_DEADLINE_SESSION_AGE_MS = 19_000L
+        /** ...or after waiting this long. */
+        private const val SWAP_MAX_SETTLE_WAIT_MS = 4_000L
+        private const val SWAP_POLL_MS = 40L
         const val ACTION_TEST_TRIGGER = "com.builtbymac.ringshield.ACTION_TEST_TRIGGER"
         const val ACTION_SHOW_DOORBELL = "com.builtbymac.ringshield.ACTION_SHOW_DOORBELL"
         const val ACTION_SHOW_FULLSCREEN = "com.builtbymac.ringshield.ACTION_SHOW_FULLSCREEN"
