@@ -268,6 +268,9 @@ class WebRtcEngine(
         // Queued behind any pending closes so the factory outlives every PeerConnection.
         runCatching {
             controlExecutor.execute {
+                // PeerConnections closed above handed their hardware decoders to a background
+                // releaser; they share eglBase, so let them finish first.
+                org.webrtc.TrueDecodeTimeVideoDecoderFactory.awaitPendingReleases(2_000L)
                 runCatching { factory.dispose() }
                 runCatching { audioDeviceModule.release() }
                 runCatching { eglBase.release() }

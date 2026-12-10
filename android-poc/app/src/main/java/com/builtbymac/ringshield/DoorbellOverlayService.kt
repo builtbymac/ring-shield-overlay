@@ -452,8 +452,13 @@ class DoorbellOverlayService : Service() {
     /**
      * Ring stops sending video ~21-22 s into each WHEP session (ICE then drops at ~27 s), measured on
      * the Shield on 10 Dec 2026. When the user has chosen to keep watching (on-demand or expanded to fullscreen),
-     * silently open a replacement WHEP session in the background and hot-swap the VideoSink on
-     * its first decoded frame so playback continues seamlessly until Back.
+     * silently open a replacement WHEP session in the background and hot-swap the VideoSink once
+     * it plays steadily, so playback continues seamlessly until Back.
+     *
+     * Steadily, not on its first frame: every new session starts with a burst that WebRTC thins out
+     * (it dropped 14-50 frames in the first 2 s of each), and swapping straight in put 170-330 ms
+     * gaps on screen just after each swap (screen recording on the Shield, 10 Dec 2026), while the
+     * old session was still playing smoothly. See [NewSessionSettleProbe] for when it swaps.
      *
      * The replacement is requested `cfg.rolloverAfterMs` (default 15 s) after the *current session*
      * was requested, not after keep-alive was armed, so the new session's first frame (~2-3 s later)
@@ -521,12 +526,12 @@ class DoorbellOverlayService : Service() {
                     val nextAudioTrack = if (cfg.includeAudioTransceiver) {
                         kotlinx.coroutines.withTimeoutOrNull(1_500L) { nextOffer.audioTrackDeferred.await() }
                     } else null
-                    val firstFrameReady = kotlinx.coroutines.CompletableDeferred<Unit>()
-                    val probeSink = org.webrtc.VideoSink { _ -> firstFrameReady.complete(Unit) }
+                    val probeSink = NewSessionSettleProbe()
                     withContext(Dispatchers.Main.immediate) {
                         nextTrack.addSink(probeSink)
                     }
-                    withTimeout(8_000L) { firstFrameReady.await() }
+                    withTimeout(8_000L) { probeSink.firstFrame.await() }
+                    val swapReason = if (early) "early rollover" else waitForSteadyNewSession(probeSink, renderer)
 
                     // Atomic hot-swap onto the existing TextureViewRenderer with zero black screen!
                     val oldTrack = activeVideoTrack
@@ -546,6 +551,7 @@ class DoorbellOverlayService : Service() {
                         oldAudio?.let { runCatching { it.setEnabled(false) } }
                         nextTrack.removeSink(probeSink)
                         nextTrack.addSink(renderer)
+                        renderer.onStreamSwitched()
                         activeVideoTrack = nextTrack
                         activeAudioTrack = nextAudioTrack
                         webrtc.setDoorbellAudioEnabled(nextAudioTrack, isDoorbellAudioEnabled)
@@ -564,7 +570,7 @@ class DoorbellOverlayService : Service() {
                     }
                     consecutiveFailures = 0
                     earlyRolloversInARow = if (early) earlyRolloversInARow + 1 else 0
-                    Log.i(TAG, "Seamless WHEP rollover complete in ${SystemClock.elapsedRealtime() - rolloverT0} ms — continuous live viewing active")
+                    Log.i(TAG, "Seamless WHEP rollover complete in ${SystemClock.elapsedRealtime() - rolloverT0} ms — continuous live viewing active (swapped: $swapReason)")
                 } catch (ex: Throwable) {
                     webrtc.closeOffer(nextOffer)
                     nextSessionUrl?.let { scope.launch { relay.stopWhep(it) } }
@@ -578,6 +584,26 @@ class DoorbellOverlayService : Service() {
                     delay((1_000L shl (consecutiveFailures - 1).coerceAtMost(3)).coerceAtMost(8_000L))
                 }
             }
+        }
+    }
+
+    /**
+     * Waits until the new session plays steadily before it replaces the old one, but never so long
+     * that the old one freezes on screen. Returns why it stopped waiting, for the log.
+     */
+    private suspend fun waitForSteadyNewSession(probe: NewSessionSettleProbe, oldRenderer: TextureViewRenderer): String {
+        val waitStart = SystemClock.elapsedRealtime()
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            val settledAfter = probe.settledAfterMs(now)
+            if (settledAfter >= 0) return "new session steady after $settledAfter ms"
+            val oldLast = oldRenderer.lastFrameMonoMs
+            if (oldLast != 0L && now - oldLast >= SWAP_OLD_STALLED_MS) return "old session stalled"
+            val oldAge = now - activeSessionStartedMonoMs
+            if (oldAge >= SWAP_DEADLINE_SESSION_AGE_MS) return "old session $oldAge ms old"
+            if (now - waitStart >= SWAP_MAX_SETTLE_WAIT_MS) return "waited ${now - waitStart} ms"
+            if (!overlayManager.isShowing) return "overlay closed"
+            delay(SWAP_POLL_MS)
         }
     }
 
@@ -799,6 +825,13 @@ class DoorbellOverlayService : Service() {
         private const val LOW_FPS_MIN_ON_SCREEN_MS = 4_000L
         /** Cap on back-to-back early (stall / choppy) swaps before falling back to the normal schedule. */
         private const val MAX_EARLY_ROLLOVERS_IN_A_ROW = 2
+        /** Swap to the new session anyway once the old one shows no frame for this long... */
+        private const val SWAP_OLD_STALLED_MS = 250L
+        /** ...or once the old session is this old (Ring stops sending at ~21 s)... */
+        private const val SWAP_DEADLINE_SESSION_AGE_MS = 19_000L
+        /** ...or after waiting this long. */
+        private const val SWAP_MAX_SETTLE_WAIT_MS = 4_000L
+        private const val SWAP_POLL_MS = 40L
         const val ACTION_TEST_TRIGGER = "com.builtbymac.ringshield.ACTION_TEST_TRIGGER"
         const val ACTION_SHOW_DOORBELL = "com.builtbymac.ringshield.ACTION_SHOW_DOORBELL"
         const val ACTION_SHOW_FULLSCREEN = "com.builtbymac.ringshield.ACTION_SHOW_FULLSCREEN"

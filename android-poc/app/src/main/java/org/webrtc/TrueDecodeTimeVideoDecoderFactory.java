@@ -6,6 +6,9 @@ import androidx.annotation.Nullable;
 import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Hardware decoder factory that reports each frame's real decode time.
@@ -22,7 +25,8 @@ import java.util.concurrent.ConcurrentSkipListSet;
  * org.webrtc to use DefaultVideoDecoderFactory's package-private constructor, so the software
  * fallback stays wired exactly as in the stock factory.
  *
- * It also marks keyframes on their way out (DecodedKeyframes), for KeyframeSmoothingDrawer.
+ * It also marks keyframes on their way out (DecodedKeyframes), for KeyframeSmoothingDrawer, and
+ * releases the hardware decoder on its own thread (see TrueDecodeTimeDecoder#release).
  */
 public final class TrueDecodeTimeVideoDecoderFactory implements VideoDecoderFactory {
   private static final String TAG = "DecodeTimeFix";
@@ -38,6 +42,18 @@ public final class TrueDecodeTimeVideoDecoderFactory implements VideoDecoderFact
     return new DefaultVideoDecoderFactory(new TrueDecodeTimeVideoDecoderFactory(sharedContext));
   }
 
+  /**
+   * Waits (up to timeoutMs) for decoders still being released in the background. Call before
+   * releasing the EGL context they share, e.g. when the whole WebRTC engine is torn down.
+   */
+  public static void awaitPendingReleases(long timeoutMs) {
+    try {
+      RELEASER.submit(() -> {}).get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+    } catch (Exception e) {
+      Log.w(TAG, "Decoder releases still pending after " + timeoutMs + " ms: " + e);
+    }
+  }
+
   @Override
   public VideoCodecInfo[] getSupportedCodecs() {
     return hardware.getSupportedCodecs();
@@ -49,6 +65,13 @@ public final class TrueDecodeTimeVideoDecoderFactory implements VideoDecoderFact
     VideoDecoder base = hardware.createDecoder(info);
     return base == null ? null : new TrueDecodeTimeDecoder(base);
   }
+
+  /** Releases decoders off WebRTC's threads; one at a time. */
+  private static final ExecutorService RELEASER = Executors.newSingleThreadExecutor(r -> {
+    Thread t = new Thread(r, "decoder-release");
+    t.setDaemon(true);
+    return t;
+  });
 
   private static final class TrueDecodeTimeDecoder implements VideoDecoder {
     private static final int MAX_PENDING = 256;
@@ -69,15 +92,24 @@ public final class TrueDecodeTimeVideoDecoderFactory implements VideoDecoderFact
     private int windowOutputs;
     private long lastLogMs;
 
+    // Set by release(); frames the old decoder still outputs afterwards are dropped.
+    private volatile boolean released;
+    @Nullable private Future<?> pendingRelease;
+
     TrueDecodeTimeDecoder(VideoDecoder inner) {
       this.inner = inner;
     }
 
     @Override
     public VideoCodecStatus initDecode(Settings settings, Callback callback) {
+      waitForPendingRelease();
+      released = false;
       startMsByTsUs.clear();
       keyTsUs.clear();
       return inner.initDecode(settings, (frame, decodeTimeMs, qp) -> {
+        if (released) {
+          return; // the codec's output thread delivers after release(); WebRTC expects nothing now
+        }
         long tsUs = frame.getTimestampNs() / 1000L;
         if (keyTsUs.remove(tsUs)) {
           DecodedKeyframes.mark(frame.getBuffer());
@@ -133,11 +165,40 @@ public final class TrueDecodeTimeVideoDecoderFactory implements VideoDecoderFact
       return result;
     }
 
+    /**
+     * Returns at once and releases the hardware decoder on another thread.
+     *
+     * AndroidVideoDecoder.release() blocks until its output thread notices, which can take up to
+     * its 100 ms dequeue timeout. WebRTC calls it on a thread the *other* live session's video
+     * also needs, so closing the old session at each keep-alive swap held up the new session's
+     * frames: a 100-140 ms gap on screen right after every swap (measured on the Shield, 10 Dec
+     * 2026; the gap ended the same millisecond the old PeerConnection finished closing).
+     */
     @Override
     public VideoCodecStatus release() {
+      released = true;
       startMsByTsUs.clear();
       keyTsUs.clear();
-      return inner.release();
+      final long t0 = SystemClock.elapsedRealtime();
+      pendingRelease = RELEASER.submit(() -> {
+        VideoCodecStatus status = inner.release();
+        Log.d(TAG, "Hardware decoder released off WebRTC's threads in "
+            + (SystemClock.elapsedRealtime() - t0) + " ms: " + status);
+      });
+      return VideoCodecStatus.OK;
+    }
+
+    private void waitForPendingRelease() {
+      Future<?> pending = pendingRelease;
+      pendingRelease = null;
+      if (pending == null) {
+        return;
+      }
+      try {
+        pending.get();
+      } catch (Exception e) {
+        Log.w(TAG, "Earlier decoder release failed: " + e);
+      }
     }
 
     @Override

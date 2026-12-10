@@ -97,6 +97,11 @@ class TextureViewRenderer(context: Context) : TextureView(context),
         }
     }
 
+    /** The frames now come from another WHEP session: smooth the change like a keyframe. */
+    fun onStreamSwitched() {
+        smoother?.onKeyframe()
+    }
+
     override fun onFrame(frame: VideoFrame) {
         val nowNs = SystemClock.elapsedRealtimeNanos()
         if (!hasReceivedWebRtcFrame) {
