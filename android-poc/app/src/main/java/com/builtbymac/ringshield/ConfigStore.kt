@@ -41,6 +41,8 @@ data class PocConfig(
      * replacement takes ~2-3 s to deliver its first frame, so this must be well under 19 s.
      */
     val rolloverAfterMs: Long = 15_000L,
+    /** Report each frame's real decode time to WebRTC (stock timing goes wrong on the Shield and makes some sessions ~1 fps). */
+    val fixDecodeTime: Boolean = true,
 )
 
 object ConfigStore {
@@ -83,6 +85,7 @@ object ConfigStore {
                 showLiveDot = json.optBoolean("showLiveDot", false),
                 showCountdownBar = json.optBoolean("showCountdownBar", false),
                 rolloverAfterMs = json.optLong("rolloverAfterMs", 15_000L).coerceIn(8_000L, 28_000L),
+                fixDecodeTime = json.optBoolean("fixDecodeTime", true),
             )
         } catch (ex: Throwable) {
             Log.e(TAG, "Failed to parse ${file.absolutePath}: ${ex.message}")
@@ -113,6 +116,7 @@ object ConfigStore {
                 put("showLiveDot", cfg.showLiveDot)
                 put("showCountdownBar", cfg.showCountdownBar)
                 put("rolloverAfterMs", cfg.rolloverAfterMs)
+                put("fixDecodeTime", cfg.fixDecodeTime)
             }
             file.writeText(json.toString(2) + "\n", Charsets.UTF_8)
         }.onFailure { Log.e(TAG, "Failed to save ${file.absolutePath}: ${it.message}") }

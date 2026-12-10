@@ -41,6 +41,7 @@ class DoorbellOverlayService : Service() {
     private var prewarmExpiryJob: Job? = null
     private var activeSessionJob: Job? = null
     private var rolloverJob: Job? = null
+    private var statsJob: Job? = null
 
     private var prewarmedOffer: PrewarmedOffer? = null
     private var activeOffer: PrewarmedOffer? = null
@@ -65,7 +66,7 @@ class DoorbellOverlayService : Service() {
         cfg = ConfigStore.load(this)
         latencyLogger = LatencyLogger(this)
         overlayManager = OverlayManager(this)
-        webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs)
+        webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs, cfg.fixDecodeTime)
         relay = RelayClient(
             cfg = cfg,
             onEvent = { ev -> scope.launch { handleRelayEvent(ev) } },
@@ -128,7 +129,7 @@ class DoorbellOverlayService : Service() {
             stopActiveStream()
             clearPrewarm()
             webrtc.release()
-            webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs)
+            webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs, cfg.fixDecodeTime)
         }
     }
 
@@ -380,6 +381,7 @@ class DoorbellOverlayService : Service() {
                 if (overlayManager.isKeepAlive) {
                     armSeamlessRollover(deviceId)
                 }
+                startStatsSampler()
 
                 // Log detailed inbound-rtp jitter/freeze/loss stats every 4 s for diagnostics
                 repeat(5) { sampleIdx ->
@@ -561,6 +563,70 @@ class DoorbellOverlayService : Service() {
         }
     }
 
+    /**
+     * Every 2 s, logs what the *current* session's video receiver did since the last sample:
+     * frames received from Ring vs decoded vs dropped, keyframes, packets, loss and recovery requests.
+     * Tells a session that Ring sends slowly apart from one the Shield receives but fails to decode.
+     */
+    private fun startStatsSampler() {
+        if (statsJob?.isActive == true) return
+        statsJob = scope.launch {
+            var sampledOffer: PrewarmedOffer? = null
+            var sessionNo = 0
+            var prev: Map<String, Double> = emptyMap()
+            val keys = listOf(
+                "framesReceived", "framesDecoded", "framesDropped", "keyFramesDecoded", "packetsReceived",
+                "packetsLost", "nackCount", "pliCount", "firCount", "freezeCount", "jitterBufferDelay",
+                "jitterBufferEmittedCount", "totalDecodeTime", "bytesReceived",
+            )
+            while (overlayManager.isShowing) {
+                delay(2_000L)
+                val offer = activeOffer ?: continue
+                if (offer !== sampledOffer) {
+                    sampledOffer = offer
+                    sessionNo++
+                    prev = emptyMap()
+                }
+                val thisSession = sessionNo
+                val startedAt = activeSessionStartedMonoMs
+                val result = kotlinx.coroutines.CompletableDeferred<Pair<Map<String, Double>, String>?>()
+                runCatching {
+                    offer.peerConnection.getStats { report ->
+                        val video = report.statsMap.values.firstOrNull {
+                            it.type == "inbound-rtp" && it.members["kind"] == "video"
+                        }
+                        if (video == null) {
+                            result.complete(null)
+                        } else {
+                            val nums = keys.associateWith { k -> (video.members[k] as? Number)?.toDouble() ?: 0.0 }
+                            val codec = (video.members["codecId"] as? String)?.let { report.statsMap[it] }
+                            val desc = "${video.members["frameWidth"]}x${video.members["frameHeight"]} " +
+                                "fps=${video.members["framesPerSecond"]} impl=${video.members["decoderImplementation"]} " +
+                                "codec=${codec?.members?.get("mimeType")} fmtp=${codec?.members?.get("sdpFmtpLine")}"
+                            result.complete(nums to desc)
+                        }
+                    }
+                }.onFailure { result.complete(null) }
+                val (nums, desc) = kotlinx.coroutines.withTimeoutOrNull(1_500L) { result.await() } ?: continue
+                if (activeOffer !== offer) continue
+                fun d(k: String) = (nums[k] ?: 0.0) - (prev[k] ?: 0.0)
+                val jbMs = if (d("jitterBufferEmittedCount") > 0) d("jitterBufferDelay") / d("jitterBufferEmittedCount") * 1000 else 0.0
+                val decMs = if (d("framesDecoded") > 0) d("totalDecodeTime") / d("framesDecoded") * 1000 else 0.0
+                val age = if (startedAt != 0L) (SystemClock.elapsedRealtime() - startedAt) / 1000.0 else -1.0
+                Log.i(
+                    TAG,
+                    "RTC_SAMPLE sess=%d age=%.1fs 2s: recv=%.0f dec=%.0f drop=%.0f key=%.0f pkts=%.0f kB=%.0f lost=%.0f nack=%.0f pli=%.0f fir=%.0f freezes=%.0f jb=%.0fms decT=%.1fms | %s".format(
+                        thisSession, age, d("framesReceived"), d("framesDecoded"), d("framesDropped"),
+                        d("keyFramesDecoded"), d("packetsReceived"), d("bytesReceived") / 1000, d("packetsLost"),
+                        d("nackCount"), d("pliCount"), d("firCount"), d("freezeCount"), jbMs, decMs,
+                        if (prev.isEmpty()) desc else "",
+                    )
+                )
+                prev = nums
+            }
+        }
+    }
+
     private fun toggleDoorbellAudio(): Boolean {
         val nextState = !isDoorbellAudioEnabled
         isDoorbellAudioEnabled = nextState
@@ -577,6 +643,8 @@ class DoorbellOverlayService : Service() {
     private fun stopActiveStream() {
         rolloverJob?.cancel()
         rolloverJob = null
+        statsJob?.cancel()
+        statsJob = null
         activeDeviceId = null
         activeSessionStartedMonoMs = 0L
         activeSessionShownMonoMs = 0L

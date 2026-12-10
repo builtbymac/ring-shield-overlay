@@ -49,6 +49,7 @@ class WebRtcEngine(
     private val context: Context,
     private val softwareDecoder: Boolean,
     private val minPlayoutDelayMs: Int = 350,
+    private val fixDecodeTime: Boolean = true,
 ) {
     val eglBase: EglBase = EglBase.create()
     private val audioDeviceModule = JavaAudioDeviceModule.builder(context)
@@ -97,6 +98,12 @@ class WebRtcEngine(
         val decoderFactory = if (softwareDecoder) {
             Log.i(TAG, "Using PlatformSoftwareVideoDecoderFactory (OMX.google.h264.decoder CPU mode, zero NVDEC contention)")
             PlatformSoftwareVideoDecoderFactory(eglBase.eglBaseContext)
+        } else if (fixDecodeTime) {
+            // Stock AndroidVideoDecoder misreports decode time once the Shield's decoder swallows a
+            // frame, and WebRTC then drops ~95% of frames (~1 fps sessions); see
+            // org.webrtc.TrueDecodeTimeVideoDecoderFactory.
+            Log.i(TAG, "Using HW MediaCodec with per-frame decode timing (fixDecodeTime)")
+            org.webrtc.TrueDecodeTimeVideoDecoderFactory.createDefault(eglBase.eglBaseContext)
         } else {
             Log.i(TAG, "Using DefaultVideoDecoderFactory (Tegra X1+ HW MediaCodec preferred)")
             DefaultVideoDecoderFactory(eglBase.eglBaseContext)
