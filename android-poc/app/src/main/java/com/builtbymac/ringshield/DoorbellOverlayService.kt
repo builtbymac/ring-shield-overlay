@@ -427,14 +427,14 @@ class DoorbellOverlayService : Service() {
     }
 
     /**
-     * Ring battery doorbells cap individual WHEP sessions at 30 s.
-     * When the user has chosen to keep watching (on-demand or expanded to fullscreen),
+     * Ring stops sending video ~21-22 s into each WHEP session (ICE then drops at ~27 s), measured on
+     * the Shield on 10 Dec 2026. When the user has chosen to keep watching (on-demand or expanded to fullscreen),
      * silently open a replacement WHEP session in the background and hot-swap the VideoSink on
      * its first decoded frame so playback continues seamlessly until Back.
      *
-     * The replacement is timed from when the *current session started* (not from when keep-alive
-     * was armed, which can be well into a PiP session and used to land past Ring's 30 s cap), and
-     * it also fires straight away if the live picture stalls. A failed attempt is retried within
+     * The replacement is requested `cfg.rolloverAfterMs` (default 15 s) after the *current session*
+     * was requested, not after keep-alive was armed, so the new session's first frame (~2-3 s later)
+     * arrives before Ring cuts the old one off. It also fires straight away if the live picture stalls. A failed attempt is retried within
      * seconds instead of waiting another full cycle with a dead session on screen.
      */
     private fun armSeamlessRollover(deviceId: String) {
@@ -452,7 +452,7 @@ class DoorbellOverlayService : Service() {
                     if (startedAt == 0L || current == null) continue
                     val now = SystemClock.elapsedRealtime()
                     val age = now - startedAt
-                    if (age >= ROLLOVER_AFTER_MS) break
+                    if (age >= cfg.rolloverAfterMs) break
                     val lastFrame = current.lastFrameMonoMs
                     if (age >= STALL_MIN_SESSION_AGE_MS && lastFrame != 0L && now - lastFrame >= STALL_ROLLOVER_MS) {
                         stalledForMs = now - lastFrame
@@ -677,12 +677,10 @@ class DoorbellOverlayService : Service() {
         private const val CHANNEL_ID = "ring_shield_listener"
         private const val NOTIFICATION_ID = 1001
 
-        /** Replace a keep-alive WHEP session this long after it started (Ring caps battery doorbells at 30 s). */
-        private const val ROLLOVER_AFTER_MS = 22_000L
         /** Roll over at once if no video frame has arrived for this long. */
         private const val STALL_ROLLOVER_MS = 1_500L
-        /** Ignore stalls in a session's first seconds (it is still starting up). */
-        private const val STALL_MIN_SESSION_AGE_MS = 5_000L
+        /** Ignore stalls in a session's first seconds (a doorbell waking up streams sparse frames). */
+        private const val STALL_MIN_SESSION_AGE_MS = 10_000L
         private const val ROLLOVER_POLL_MS = 250L
         const val ACTION_TEST_TRIGGER = "com.builtbymac.ringshield.ACTION_TEST_TRIGGER"
         const val ACTION_SHOW_DOORBELL = "com.builtbymac.ringshield.ACTION_SHOW_DOORBELL"

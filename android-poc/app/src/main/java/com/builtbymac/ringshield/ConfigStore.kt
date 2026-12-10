@@ -35,6 +35,12 @@ data class PocConfig(
     val cropRingWatermark: Boolean = true,
     val showLiveDot: Boolean = false,
     val showCountdownBar: Boolean = false,
+    /**
+     * Keep-alive: start the replacement WHEP session this long after the current one was requested.
+     * Ring stops sending video ~21-22 s into each session (measured on the Shield, 10 Dec 2026) and a
+     * replacement takes ~2-3 s to deliver its first frame, so this must be well under 19 s.
+     */
+    val rolloverAfterMs: Long = 15_000L,
 )
 
 object ConfigStore {
@@ -76,6 +82,7 @@ object ConfigStore {
                 cropRingWatermark = json.optBoolean("cropRingWatermark", true),
                 showLiveDot = json.optBoolean("showLiveDot", false),
                 showCountdownBar = json.optBoolean("showCountdownBar", false),
+                rolloverAfterMs = json.optLong("rolloverAfterMs", 15_000L).coerceIn(8_000L, 28_000L),
             )
         } catch (ex: Throwable) {
             Log.e(TAG, "Failed to parse ${file.absolutePath}: ${ex.message}")
@@ -105,6 +112,7 @@ object ConfigStore {
                 put("cropRingWatermark", cfg.cropRingWatermark)
                 put("showLiveDot", cfg.showLiveDot)
                 put("showCountdownBar", cfg.showCountdownBar)
+                put("rolloverAfterMs", cfg.rolloverAfterMs)
             }
             file.writeText(json.toString(2) + "\n", Charsets.UTF_8)
         }.onFailure { Log.e(TAG, "Failed to save ${file.absolutePath}: ${it.message}") }
