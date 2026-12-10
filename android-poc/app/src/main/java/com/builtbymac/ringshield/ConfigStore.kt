@@ -31,7 +31,14 @@ data class PocConfig(
     val includeAudioTransceiver: Boolean = true,
     val iceGatherBudgetMs: Long = 1500L,
     val prewarmTtlMs: Long = 45_000L,
-    val minPlayoutDelayMs: Int = 200,
+    /**
+     * Minimum WebRTC playout delay. Each keep-alive session after the first starts with Ring
+     * sending its last ~2 s of video in a burst, which leaves WebRTC's buffer thinner than this
+     * number, and every 2 s keyframe then arrives late. 150 s of fullscreen per value on the
+     * Shield (10 Dec 2026), stalls from late frames: 300 ms 18, 350 ms 9, 400 ms 7, 450 ms 2-3,
+     * 475 ms 1, 500 ms 0-2. 450 is the lowest value past that knee.
+     */
+    val minPlayoutDelayMs: Int = 450,
     val cropRingWatermark: Boolean = true,
     val showLiveDot: Boolean = false,
     val showCountdownBar: Boolean = false,
@@ -82,7 +89,7 @@ object ConfigStore {
                 includeAudioTransceiver = json.optBoolean("includeAudioTransceiver", true),
                 iceGatherBudgetMs = json.optLong("iceGatherBudgetMs", 1500L).coerceIn(50L, 5000L),
                 prewarmTtlMs = json.optLong("prewarmTtlMs", 45_000L).coerceIn(5_000L, 90_000L),
-                minPlayoutDelayMs = json.optInt("minPlayoutDelayMs", 200).coerceIn(0, 1500),
+                minPlayoutDelayMs = json.optInt("minPlayoutDelayMs", 450).coerceIn(0, 1500),
                 cropRingWatermark = json.optBoolean("cropRingWatermark", true),
                 showLiveDot = json.optBoolean("showLiveDot", false),
                 showCountdownBar = json.optBoolean("showCountdownBar", false),

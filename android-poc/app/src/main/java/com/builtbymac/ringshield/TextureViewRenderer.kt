@@ -114,6 +114,11 @@ class TextureViewRenderer(context: Context) : TextureView(context),
             val wallDt = (nowNs - lastFrameWallNs) / 1_000_000f
             val ptsDt = (frame.timestampNs - lastFramePtsNs) / 1_000_000f
             if (ptsDt < 0f) ptsBackwardsCount++
+            if (wallDt >= GAP_LOG_MS) {
+                // pts close to wall: the camera sent no frames in between. pts ~40 ms: the frame
+                // was due but arrived late (network, jitter buffer too thin, or the Shield).
+                Log.i(TAG, "FRAME_GAP wall=%.0f pts=%.0f".format(wallDt, ptsDt))
+            }
             if (wallDt >= STALL_LOG_MS) {
                 Log.w(TAG, "VIDEO_STALL no frame for %.0f ms".format(wallDt))
             }
@@ -235,6 +240,7 @@ class TextureViewRenderer(context: Context) : TextureView(context),
     companion object {
         private const val TAG = "TextureViewRenderer"
         private const val STALL_LOG_MS = 400f
+        private const val GAP_LOG_MS = 100f
         private const val RECENT_FRAMES = 64
     }
 }

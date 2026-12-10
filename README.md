@@ -132,7 +132,7 @@ Push `/sdcard/Android/data/com.builtbymac.ringshield/files/config.json`:
   "includeAudioTransceiver": true,
   "iceGatherBudgetMs": 1500,
   "prewarmTtlMs": 45000,
-  "minPlayoutDelayMs": 200,
+  "minPlayoutDelayMs": 450,
   "cropRingWatermark": true,
   "showLiveDot": false,
   "showCountdownBar": false
