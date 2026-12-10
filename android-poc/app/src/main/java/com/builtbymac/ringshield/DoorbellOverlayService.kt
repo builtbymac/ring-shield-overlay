@@ -58,6 +58,15 @@ class DoorbellOverlayService : Service() {
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    /** One offscreen frame through the real video path now, so the first doorbell frame isn't slow; see RenderPathWarmup. */
+    private fun warmUpVideoPath() {
+        if (cfg.softwareDecoder) return
+        val ctx = applicationContext
+        val egl = webrtc.eglBase.eglBaseContext
+        val watermark = cfg.cropRingWatermark
+        Thread({ RenderPathWarmup.run(ctx, egl, watermark) }, "video-path-warmup").start()
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -67,6 +76,7 @@ class DoorbellOverlayService : Service() {
         latencyLogger = LatencyLogger(this)
         overlayManager = OverlayManager(this)
         webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs, cfg.fixDecodeTime)
+        warmUpVideoPath()
         relay = RelayClient(
             cfg = cfg,
             onEvent = { ev -> scope.launch { handleRelayEvent(ev) } },
@@ -125,11 +135,17 @@ class DoorbellOverlayService : Service() {
         val prev = cfg
         cfg = ConfigStore.load(this)
         Log.i(TAG, "Reloaded config.json (corner=${cfg.corner}, size=${cfg.overlayWidthPx}x${cfg.overlayHeightPx}, dur=${cfg.overlayDurationSec}s, crop=${cfg.cropRingWatermark}, dot=${cfg.showLiveDot}, bar=${cfg.showCountdownBar}, delay=${cfg.minPlayoutDelayMs}ms)")
-        if (prev.softwareDecoder != cfg.softwareDecoder || prev.minPlayoutDelayMs != cfg.minPlayoutDelayMs) {
+        val engineChanged = prev.softwareDecoder != cfg.softwareDecoder ||
+            prev.minPlayoutDelayMs != cfg.minPlayoutDelayMs ||
+            prev.fixDecodeTime != cfg.fixDecodeTime
+        if (engineChanged) {
             stopActiveStream()
             clearPrewarm()
             webrtc.release()
             webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs, cfg.fixDecodeTime)
+        }
+        if (engineChanged || (cfg.cropRingWatermark && !prev.cropRingWatermark)) {
+            warmUpVideoPath()
         }
     }
 
