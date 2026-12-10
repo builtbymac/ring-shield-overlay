@@ -39,6 +39,10 @@ class TextureViewRenderer(context: Context) : TextureView(context),
     private var swapDtCount = 0
     private var ptsBackwardsCount = 0
 
+    /** elapsedRealtime() of the last frame handed to this sink; 0 until the first frame. */
+    @Volatile var lastFrameMonoMs: Long = 0L
+        private set
+
     init {
         surfaceTextureListener = this
         // Opaque TextureView skips per-frame alpha compositing over playing YouTube/HDR video
@@ -56,6 +60,7 @@ class TextureViewRenderer(context: Context) : TextureView(context),
         hasReceivedWebRtcFrame = false
         firstFrameNotified = false
         lastFrameWallNs = 0L
+        lastFrameMonoMs = 0L
         lastFramePtsNs = Long.MIN_VALUE
         lastSwapWallNs = 0L
         wallDtCount = 0
@@ -89,6 +94,9 @@ class TextureViewRenderer(context: Context) : TextureView(context),
             val wallDt = (nowNs - lastFrameWallNs) / 1_000_000f
             val ptsDt = (frame.timestampNs - lastFramePtsNs) / 1_000_000f
             if (ptsDt < 0f) ptsBackwardsCount++
+            if (wallDt >= STALL_LOG_MS) {
+                Log.w(TAG, "VIDEO_STALL no frame for %.0f ms".format(wallDt))
+            }
             if (wallDtCount < wallDtsMs.size) {
                 wallDtsMs[wallDtCount] = wallDt
                 ptsDtsMs[wallDtCount] = ptsDt
@@ -99,6 +107,7 @@ class TextureViewRenderer(context: Context) : TextureView(context),
             }
         }
         lastFrameWallNs = nowNs
+        lastFrameMonoMs = nowNs / 1_000_000L
         lastFramePtsNs = frame.timestampNs
         eglRenderer.onFrame(frame)
     }
@@ -196,5 +205,6 @@ class TextureViewRenderer(context: Context) : TextureView(context),
 
     companion object {
         private const val TAG = "TextureViewRenderer"
+        private const val STALL_LOG_MS = 400f
     }
 }

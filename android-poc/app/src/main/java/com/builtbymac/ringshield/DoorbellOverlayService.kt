@@ -49,6 +49,8 @@ class DoorbellOverlayService : Service() {
     private var isDoorbellAudioEnabled: Boolean = false
     private var activeRenderer: TextureViewRenderer? = null
     private var activeSessionUrl: String? = null
+    /** elapsedRealtime() when the live WHEP session was requested from Ring; 0 when none. */
+    private var activeSessionStartedMonoMs: Long = 0L
     private var activeDeviceId: String? = null
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -342,6 +344,7 @@ class DoorbellOverlayService : Service() {
                 trial.whepAnswerMonoMs = SystemClock.elapsedRealtime()
                 trial.ringServerRttMs = answer.ringRttMs
                 activeSessionUrl = answer.sessionUrl
+                activeSessionStartedMonoMs = trial.whepSentMonoMs ?: SystemClock.elapsedRealtime()
 
                 webrtc.applyAnswer(offer, answer.sdpAnswer, cfg.stripTwcc)
 
@@ -426,22 +429,49 @@ class DoorbellOverlayService : Service() {
     /**
      * Ring battery doorbells cap individual WHEP sessions at 30 s.
      * When the user has chosen to keep watching (on-demand or expanded to fullscreen),
-     * silently open a replacement WHEP session every 24 s in the background and hot-swap
-     * the VideoSink on the first decoded frame so playback continues seamlessly until Back!
+     * silently open a replacement WHEP session in the background and hot-swap the VideoSink on
+     * its first decoded frame so playback continues seamlessly until Back.
+     *
+     * The replacement is timed from when the *current session started* (not from when keep-alive
+     * was armed, which can be well into a PiP session and used to land past Ring's 30 s cap), and
+     * it also fires straight away if the live picture stalls. A failed attempt is retried within
+     * seconds instead of waiting another full cycle with a dead session on screen.
      */
     private fun armSeamlessRollover(deviceId: String) {
         if (rolloverJob?.isActive == true) return
         rolloverJob = scope.launch {
+            var consecutiveFailures = 0
             while (overlayManager.isShowing && overlayManager.isKeepAlive) {
-                delay(24_000L)
-                if (!overlayManager.isShowing || !overlayManager.isKeepAlive) break
+                // Wait until the live session is due for replacement, or its video has stalled.
+                var stalledForMs = 0L
+                while (true) {
+                    delay(ROLLOVER_POLL_MS)
+                    if (!overlayManager.isShowing || !overlayManager.isKeepAlive) return@launch
+                    val startedAt = activeSessionStartedMonoMs
+                    val current = activeRenderer
+                    if (startedAt == 0L || current == null) continue
+                    val now = SystemClock.elapsedRealtime()
+                    val age = now - startedAt
+                    if (age >= ROLLOVER_AFTER_MS) break
+                    val lastFrame = current.lastFrameMonoMs
+                    if (age >= STALL_MIN_SESSION_AGE_MS && lastFrame != 0L && now - lastFrame >= STALL_ROLLOVER_MS) {
+                        stalledForMs = now - lastFrame
+                        break
+                    }
+                }
                 val renderer = activeRenderer ?: break
 
-                Log.i(TAG, "Keep-alive active: preparing seamless background WHEP rollover...")
+                if (stalledForMs > 0L) {
+                    Log.w(TAG, "Live video stalled for $stalledForMs ms: rolling over to a new WHEP session now")
+                } else {
+                    Log.i(TAG, "Keep-alive active: preparing seamless background WHEP rollover...")
+                }
+                val rolloverT0 = SystemClock.elapsedRealtime()
                 var nextOffer: PrewarmedOffer? = null
                 var nextSessionUrl: String? = null
                 try {
                     nextOffer = webrtc.prepareOffer(cfg)
+                    val whepSentAt = SystemClock.elapsedRealtime()
                     val answer = relay.startWhep(deviceId, nextOffer.sdpOffer)
                     nextSessionUrl = answer.sessionUrl
                     webrtc.applyAnswer(nextOffer, answer.sdpAnswer, cfg.stripTwcc)
@@ -463,12 +493,13 @@ class DoorbellOverlayService : Service() {
                     val oldOffer = activeOffer
                     val oldSessionUrl = activeSessionUrl
 
-                    withContext(Dispatchers.Main.immediate) {
-                        if (!overlayManager.isShowing) {
+                    val swapped = withContext(Dispatchers.Main.immediate) {
+                        if (!overlayManager.isShowing || activeRenderer !== renderer) {
+                            // Overlay went away meanwhile; stopActiveStream() already closed the old session.
                             nextTrack.removeSink(probeSink)
                             webrtc.closeOffer(nextOffer)
                             nextSessionUrl?.let { scope.launch { relay.stopWhep(it) } }
-                            return@withContext
+                            return@withContext false
                         }
                         oldTrack?.let { runCatching { it.removeSink(renderer) } }
                         oldAudio?.let { runCatching { it.setEnabled(false) } }
@@ -479,18 +510,29 @@ class DoorbellOverlayService : Service() {
                         webrtc.setDoorbellAudioEnabled(nextAudioTrack, isDoorbellAudioEnabled)
                         activeOffer = nextOffer
                         activeSessionUrl = nextSessionUrl
+                        activeSessionStartedMonoMs = whepSentAt
+                        true
                     }
+                    if (!swapped) break
 
+                    // Old PeerConnection is torn down on the WebRTC control thread, not here.
                     webrtc.closeOffer(oldOffer)
                     if (oldSessionUrl != null) {
                         scope.launch { relay.stopWhep(oldSessionUrl) }
                     }
-                    Log.i(TAG, "Seamless WHEP rollover complete — continuous live viewing active")
+                    consecutiveFailures = 0
+                    Log.i(TAG, "Seamless WHEP rollover complete in ${SystemClock.elapsedRealtime() - rolloverT0} ms — continuous live viewing active")
                 } catch (ex: Throwable) {
-                    Log.w(TAG, "Background WHEP rollover failed: ${ex.message}")
                     webrtc.closeOffer(nextOffer)
                     nextSessionUrl?.let { scope.launch { relay.stopWhep(it) } }
-                    delay(2_000L)
+                    // Job cancelled (overlay dismissed): clean up above, then stop. Timeouts are failures.
+                    if (ex is kotlinx.coroutines.CancellationException &&
+                        ex !is kotlinx.coroutines.TimeoutCancellationException
+                    ) throw ex
+                    consecutiveFailures++
+                    Log.w(TAG, "Background WHEP rollover failed (attempt $consecutiveFailures): ${ex.message}")
+                    // The current session is already due, so retry soon rather than after a full cycle.
+                    delay((1_000L shl (consecutiveFailures - 1).coerceAtMost(3)).coerceAtMost(8_000L))
                 }
             }
         }
@@ -513,6 +555,7 @@ class DoorbellOverlayService : Service() {
         rolloverJob?.cancel()
         rolloverJob = null
         activeDeviceId = null
+        activeSessionStartedMonoMs = 0L
 
         val wasAudioEnabled = isDoorbellAudioEnabled
         isDoorbellAudioEnabled = false
@@ -633,6 +676,14 @@ class DoorbellOverlayService : Service() {
         private const val TAG = "DoorbellOverlayService"
         private const val CHANNEL_ID = "ring_shield_listener"
         private const val NOTIFICATION_ID = 1001
+
+        /** Replace a keep-alive WHEP session this long after it started (Ring caps battery doorbells at 30 s). */
+        private const val ROLLOVER_AFTER_MS = 22_000L
+        /** Roll over at once if no video frame has arrived for this long. */
+        private const val STALL_ROLLOVER_MS = 1_500L
+        /** Ignore stalls in a session's first seconds (it is still starting up). */
+        private const val STALL_MIN_SESSION_AGE_MS = 5_000L
+        private const val ROLLOVER_POLL_MS = 250L
         const val ACTION_TEST_TRIGGER = "com.builtbymac.ringshield.ACTION_TEST_TRIGGER"
         const val ACTION_SHOW_DOORBELL = "com.builtbymac.ringshield.ACTION_SHOW_DOORBELL"
         const val ACTION_SHOW_FULLSCREEN = "com.builtbymac.ringshield.ACTION_SHOW_FULLSCREEN"
