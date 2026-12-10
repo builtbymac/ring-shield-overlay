@@ -43,6 +43,16 @@ class TextureViewRenderer(context: Context) : TextureView(context),
     @Volatile var lastFrameMonoMs: Long = 0L
         private set
 
+    // Arrival times of the most recent frames, for frameCountSince() (written on the frame thread).
+    private val recentFrameMs = LongArray(RECENT_FRAMES)
+    private var recentFrameNext = 0
+    private val recentLock = Any()
+
+    /** Number of frames received at or after [sinceMonoMs] (elapsedRealtime), up to the last 64. */
+    fun frameCountSince(sinceMonoMs: Long): Int = synchronized(recentLock) {
+        recentFrameMs.count { it != 0L && it >= sinceMonoMs }
+    }
+
     init {
         surfaceTextureListener = this
         // Opaque TextureView skips per-frame alpha compositing over playing YouTube/HDR video
@@ -61,6 +71,10 @@ class TextureViewRenderer(context: Context) : TextureView(context),
         firstFrameNotified = false
         lastFrameWallNs = 0L
         lastFrameMonoMs = 0L
+        synchronized(recentLock) {
+            recentFrameMs.fill(0L)
+            recentFrameNext = 0
+        }
         lastFramePtsNs = Long.MIN_VALUE
         lastSwapWallNs = 0L
         wallDtCount = 0
@@ -108,6 +122,10 @@ class TextureViewRenderer(context: Context) : TextureView(context),
         }
         lastFrameWallNs = nowNs
         lastFrameMonoMs = nowNs / 1_000_000L
+        synchronized(recentLock) {
+            recentFrameMs[recentFrameNext] = lastFrameMonoMs
+            recentFrameNext = (recentFrameNext + 1) % RECENT_FRAMES
+        }
         lastFramePtsNs = frame.timestampNs
         eglRenderer.onFrame(frame)
     }
@@ -206,5 +224,6 @@ class TextureViewRenderer(context: Context) : TextureView(context),
     companion object {
         private const val TAG = "TextureViewRenderer"
         private const val STALL_LOG_MS = 400f
+        private const val RECENT_FRAMES = 64
     }
 }

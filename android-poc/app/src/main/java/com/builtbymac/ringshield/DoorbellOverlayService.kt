@@ -51,6 +51,8 @@ class DoorbellOverlayService : Service() {
     private var activeSessionUrl: String? = null
     /** elapsedRealtime() when the live WHEP session was requested from Ring; 0 when none. */
     private var activeSessionStartedMonoMs: Long = 0L
+    /** elapsedRealtime() when the live session's video went on screen; 0 when none. */
+    private var activeSessionShownMonoMs: Long = 0L
     private var activeDeviceId: String? = null
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -291,6 +293,7 @@ class DoorbellOverlayService : Service() {
                     keepAliveUntilDismissed = keepAliveUntilDismissed,
                     onFirstFrameVisible = {
                         val now = SystemClock.elapsedRealtime()
+                        if (activeSessionShownMonoMs == 0L) activeSessionShownMonoMs = now
                         if (trial.firstFrameMonoMs == null) {
                             trial.firstFrameMonoMs = now
                             trial.overlayVisibleMonoMs = now
@@ -434,16 +437,20 @@ class DoorbellOverlayService : Service() {
      *
      * The replacement is requested `cfg.rolloverAfterMs` (default 15 s) after the *current session*
      * was requested, not after keep-alive was armed, so the new session's first frame (~2-3 s later)
-     * arrives before Ring cuts the old one off. It also fires straight away if the live picture stalls. A failed attempt is retried within
+     * arrives before Ring cuts the old one off. It also fires straight away if the live picture stalls,
+     * or if Ring delivered a choppy session (~1 fps, seen in about 1 in 7 sessions): the next session
+     * is normally smooth. At most [MAX_EARLY_ROLLOVERS_IN_A_ROW] early swaps happen back to back. A failed attempt is retried within
      * seconds instead of waiting another full cycle with a dead session on screen.
      */
     private fun armSeamlessRollover(deviceId: String) {
         if (rolloverJob?.isActive == true) return
         rolloverJob = scope.launch {
             var consecutiveFailures = 0
+            var earlyRolloversInARow = 0
             while (overlayManager.isShowing && overlayManager.isKeepAlive) {
-                // Wait until the live session is due for replacement, or its video has stalled.
+                // Wait until the live session is due for replacement, or its video has stalled or is choppy.
                 var stalledForMs = 0L
+                var lowFpsFrames = -1
                 while (true) {
                     delay(ROLLOVER_POLL_MS)
                     if (!overlayManager.isShowing || !overlayManager.isKeepAlive) return@launch
@@ -458,11 +465,25 @@ class DoorbellOverlayService : Service() {
                         stalledForMs = now - lastFrame
                         break
                     }
+                    val shownAt = activeSessionShownMonoMs
+                    if (earlyRolloversInARow < MAX_EARLY_ROLLOVERS_IN_A_ROW &&
+                        shownAt != 0L && now - shownAt >= LOW_FPS_MIN_ON_SCREEN_MS &&
+                        age < cfg.rolloverAfterMs - LOW_FPS_WINDOW_MS
+                    ) {
+                        val frames = current.frameCountSince(now - LOW_FPS_WINDOW_MS)
+                        if (frames < LOW_FPS_MIN_FRAMES) {
+                            lowFpsFrames = frames
+                            break
+                        }
+                    }
                 }
                 val renderer = activeRenderer ?: break
+                val early = stalledForMs > 0L || lowFpsFrames >= 0
 
                 if (stalledForMs > 0L) {
                     Log.w(TAG, "Live video stalled for $stalledForMs ms: rolling over to a new WHEP session now")
+                } else if (lowFpsFrames >= 0) {
+                    Log.w(TAG, "LOW_FPS session: $lowFpsFrames frames in ${LOW_FPS_WINDOW_MS} ms: rolling over to a new WHEP session now")
                 } else {
                     Log.i(TAG, "Keep-alive active: preparing seamless background WHEP rollover...")
                 }
@@ -511,6 +532,7 @@ class DoorbellOverlayService : Service() {
                         activeOffer = nextOffer
                         activeSessionUrl = nextSessionUrl
                         activeSessionStartedMonoMs = whepSentAt
+                        activeSessionShownMonoMs = SystemClock.elapsedRealtime()
                         true
                     }
                     if (!swapped) break
@@ -521,6 +543,7 @@ class DoorbellOverlayService : Service() {
                         scope.launch { relay.stopWhep(oldSessionUrl) }
                     }
                     consecutiveFailures = 0
+                    earlyRolloversInARow = if (early) earlyRolloversInARow + 1 else 0
                     Log.i(TAG, "Seamless WHEP rollover complete in ${SystemClock.elapsedRealtime() - rolloverT0} ms — continuous live viewing active")
                 } catch (ex: Throwable) {
                     webrtc.closeOffer(nextOffer)
@@ -556,6 +579,7 @@ class DoorbellOverlayService : Service() {
         rolloverJob = null
         activeDeviceId = null
         activeSessionStartedMonoMs = 0L
+        activeSessionShownMonoMs = 0L
 
         val wasAudioEnabled = isDoorbellAudioEnabled
         isDoorbellAudioEnabled = false
@@ -682,6 +706,13 @@ class DoorbellOverlayService : Service() {
         /** Ignore stalls in a session's first seconds (a doorbell waking up streams sparse frames). */
         private const val STALL_MIN_SESSION_AGE_MS = 10_000L
         private const val ROLLOVER_POLL_MS = 250L
+        /** A session showing fewer than this many frames in the window is choppy (Ring sends 25 fps). */
+        private const val LOW_FPS_MIN_FRAMES = 15
+        private const val LOW_FPS_WINDOW_MS = 3_000L
+        /** Judge a session's frame rate only after it has been on screen this long (skips doorbell warm-up). */
+        private const val LOW_FPS_MIN_ON_SCREEN_MS = 4_000L
+        /** Cap on back-to-back early (stall / choppy) swaps before falling back to the normal schedule. */
+        private const val MAX_EARLY_ROLLOVERS_IN_A_ROW = 2
         const val ACTION_TEST_TRIGGER = "com.builtbymac.ringshield.ACTION_TEST_TRIGGER"
         const val ACTION_SHOW_DOORBELL = "com.builtbymac.ringshield.ACTION_SHOW_DOORBELL"
         const val ACTION_SHOW_FULLSCREEN = "com.builtbymac.ringshield.ACTION_SHOW_FULLSCREEN"
