@@ -5,9 +5,9 @@ import android.graphics.SurfaceTexture
 import android.os.SystemClock
 import android.util.Log
 import android.view.TextureView
+import org.webrtc.DecodedKeyframes
 import org.webrtc.EglBase
 import org.webrtc.EglRenderer
-import org.webrtc.GlRectDrawer
 import org.webrtc.RendererCommon
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
@@ -38,6 +38,8 @@ class TextureViewRenderer(context: Context) : TextureView(context),
     private var wallDtCount = 0
     private var swapDtCount = 0
     private var ptsBackwardsCount = 0
+    private var keyframeCount = 0
+    private var smoother: KeyframeSmoothingDrawer? = null
 
     /** elapsedRealtime() of the last frame handed to this sink; 0 until the first frame. */
     @Volatile var lastFrameMonoMs: Long = 0L
@@ -62,6 +64,7 @@ class TextureViewRenderer(context: Context) : TextureView(context),
     fun init(
         eglContext: EglBase.Context,
         inpaintWatermarks: Boolean = true,
+        smoothKeyframes: Boolean = true,
         onFirstFrame: () -> Unit,
         onResolutionChanged: ((Int, Int) -> Unit)? = null,
     ) {
@@ -80,15 +83,13 @@ class TextureViewRenderer(context: Context) : TextureView(context),
         wallDtCount = 0
         swapDtCount = 0
         ptsBackwardsCount = 0
+        keyframeCount = 0
         this.onFirstFrame = onFirstFrame
         this.onResolutionChanged = onResolutionChanged
 
-        val drawer: RendererCommon.GlDrawer = if (inpaintWatermarks) {
-            Log.i(TAG, "Using WatermarkInpaintDrawer (mask-guided 4-dir GPU watermark eraser ON)")
-            org.webrtc.WatermarkInpaintDrawerFactory.create(context)
-        } else {
-            GlRectDrawer()
-        }
+        if (inpaintWatermarks) Log.i(TAG, "Using WatermarkInpaintDrawer (mask-guided 4-dir GPU watermark eraser ON)")
+        val drawer = createVideoDrawer(context, inpaintWatermarks, smoothKeyframes)
+        smoother = drawer as? KeyframeSmoothingDrawer
         eglRenderer.init(eglContext, EglBase.CONFIG_PLAIN, drawer)
         if (isAvailable && surfaceTexture != null) {
             eglRenderer.createEglSurface(surfaceTexture)
@@ -127,6 +128,10 @@ class TextureViewRenderer(context: Context) : TextureView(context),
             recentFrameNext = (recentFrameNext + 1) % RECENT_FRAMES
         }
         lastFramePtsNs = frame.timestampNs
+        if (DecodedKeyframes.consume(frame.buffer)) {
+            keyframeCount++
+            smoother?.onKeyframe()
+        }
         eglRenderer.onFrame(frame)
     }
 
@@ -155,7 +160,7 @@ class TextureViewRenderer(context: Context) : TextureView(context),
         }
         Log.i(
             TAG,
-            "FRAME_PACING n=%d wallDt(min/p50/p95/max)=%.1f/%.1f/%.1f/%.1fms(b=%d,s=%d) ptsBack=%d ptsDt(min/p50/max)=%.1f/%.1f/%.1fms %s".format(
+            "FRAME_PACING n=%d wallDt(min/p50/p95/max)=%.1f/%.1f/%.1f/%.1fms(b=%d,s=%d) ptsBack=%d ptsDt(min/p50/max)=%.1f/%.1f/%.1fms keyframes=%d %s".format(
                 n,
                 wSorted.first(),
                 wSorted[n / 2],
@@ -167,6 +172,7 @@ class TextureViewRenderer(context: Context) : TextureView(context),
                 pSorted.first(),
                 pSorted[n / 2],
                 pSorted.last(),
+                keyframeCount,
                 swapStr,
             )
         )

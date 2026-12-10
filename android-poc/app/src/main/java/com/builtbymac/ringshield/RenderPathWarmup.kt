@@ -11,16 +11,15 @@ import android.util.Log
 import android.view.Surface
 import org.webrtc.EglBase
 import org.webrtc.EglRenderer
-import org.webrtc.GlRectDrawer
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoFrame
-import org.webrtc.WatermarkInpaintDrawerFactory
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
  * Pushes one black 720p H.264 frame through the real video path once, offscreen, when the
- * service starts: hardware decoder -> SurfaceTextureHelper -> EglRenderer -> watermark drawer.
+ * service starts: hardware decoder -> SurfaceTextureHelper -> EglRenderer -> the views' drawer
+ * (watermark removal and keyframe smoothing).
  *
  * NVIDIA's GL driver compiles the watermark shader for the exact decoder image it samples. With a
  * cold shader cache (the first stream after the app starts or is updated: Android clears the cache
@@ -41,7 +40,7 @@ object RenderPathWarmup {
     private const val H = 720
 
     /** Blocking; call on a background thread. */
-    fun run(context: Context, rootEglContext: EglBase.Context, watermarkDrawer: Boolean) {
+    fun run(context: Context, rootEglContext: EglBase.Context, watermarkDrawer: Boolean, smoothKeyframes: Boolean) {
         val startMs = SystemClock.elapsedRealtime()
         val callbackThread = HandlerThread("warmup-callbacks").apply { start() }
         val callbacks = Handler(callbackThread.looper)
@@ -52,7 +51,7 @@ object RenderPathWarmup {
         val renderer = EglRenderer("RenderPathWarmup")
         var result: String
         try {
-            val drawer = if (watermarkDrawer) WatermarkInpaintDrawerFactory.create(context) else GlRectDrawer()
+            val drawer = createVideoDrawer(context, watermarkDrawer, smoothKeyframes)
             renderer.init(rootEglContext, EglBase.CONFIG_PLAIN, drawer)
             renderer.createEglSurface(target)
             result = feedBlackFrame(context, rootEglContext) { renderer.onFrame(it) }

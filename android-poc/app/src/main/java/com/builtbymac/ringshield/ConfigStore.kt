@@ -43,6 +43,8 @@ data class PocConfig(
     val rolloverAfterMs: Long = 15_000L,
     /** Report each frame's real decode time to WebRTC (stock timing goes wrong on the Shield and makes some sessions ~1 fps). */
     val fixDecodeTime: Boolean = true,
+    /** Hide the 2-second texture pulse from Ring's soft keyframes (KeyframeSmoothingDrawer; needs fixDecodeTime). */
+    val smoothKeyframes: Boolean = true,
 )
 
 object ConfigStore {
@@ -86,6 +88,7 @@ object ConfigStore {
                 showCountdownBar = json.optBoolean("showCountdownBar", false),
                 rolloverAfterMs = json.optLong("rolloverAfterMs", 15_000L).coerceIn(8_000L, 28_000L),
                 fixDecodeTime = json.optBoolean("fixDecodeTime", true),
+                smoothKeyframes = json.optBoolean("smoothKeyframes", true),
             )
         } catch (ex: Throwable) {
             Log.e(TAG, "Failed to parse ${file.absolutePath}: ${ex.message}")
@@ -117,6 +120,7 @@ object ConfigStore {
                 put("showCountdownBar", cfg.showCountdownBar)
                 put("rolloverAfterMs", cfg.rolloverAfterMs)
                 put("fixDecodeTime", cfg.fixDecodeTime)
+                put("smoothKeyframes", cfg.smoothKeyframes)
             }
             file.writeText(json.toString(2) + "\n", Charsets.UTF_8)
         }.onFailure { Log.e(TAG, "Failed to save ${file.absolutePath}: ${it.message}") }

@@ -5,6 +5,7 @@ import android.util.Log;
 import androidx.annotation.Nullable;
 import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ConcurrentSkipListSet;
 
 /**
  * Hardware decoder factory that reports each frame's real decode time.
@@ -20,6 +21,8 @@ import java.util.concurrent.ConcurrentSkipListMap;
  * This wraps the hardware decoder and times each frame by its own timestamp instead. It lives in
  * org.webrtc to use DefaultVideoDecoderFactory's package-private constructor, so the software
  * fallback stays wired exactly as in the stock factory.
+ *
+ * It also marks keyframes on their way out (DecodedKeyframes), for KeyframeSmoothingDrawer.
  */
 public final class TrueDecodeTimeVideoDecoderFactory implements VideoDecoderFactory {
   private static final String TAG = "DecodeTimeFix";
@@ -54,6 +57,8 @@ public final class TrueDecodeTimeVideoDecoderFactory implements VideoDecoderFact
     private final VideoDecoder inner;
     // Frame timestamp (us) -> elapsedRealtime when it went into the decoder.
     private final ConcurrentSkipListMap<Long, Long> startMsByTsUs = new ConcurrentSkipListMap<>();
+    // Timestamps (us) of keyframes queued and not yet out.
+    private final ConcurrentSkipListSet<Long> keyTsUs = new ConcurrentSkipListSet<>();
 
     // Diagnostics, written on the decoder's output thread except `inputs`.
     private volatile int inputs;
@@ -71,8 +76,14 @@ public final class TrueDecodeTimeVideoDecoderFactory implements VideoDecoderFact
     @Override
     public VideoCodecStatus initDecode(Settings settings, Callback callback) {
       startMsByTsUs.clear();
+      keyTsUs.clear();
       return inner.initDecode(settings, (frame, decodeTimeMs, qp) -> {
-        Integer fixed = trueDecodeTime(frame.getTimestampNs() / 1000L, decodeTimeMs);
+        long tsUs = frame.getTimestampNs() / 1000L;
+        if (keyTsUs.remove(tsUs)) {
+          DecodedKeyframes.mark(frame.getBuffer());
+        }
+        keyTsUs.headSet(tsUs).clear();
+        Integer fixed = trueDecodeTime(tsUs, decodeTimeMs);
         callback.onDecodedFrame(frame, fixed, qp);
       });
     }
@@ -83,6 +94,9 @@ public final class TrueDecodeTimeVideoDecoderFactory implements VideoDecoderFact
       startMsByTsUs.put(tsUs, SystemClock.elapsedRealtime());
       if (startMsByTsUs.size() > MAX_PENDING) {
         startMsByTsUs.pollFirstEntry();
+      }
+      if (frame.frameType == EncodedImage.FrameType.VideoFrameKey) {
+        keyTsUs.add(tsUs);
       }
       inputs++;
       return inner.decode(frame, info);
@@ -122,6 +136,7 @@ public final class TrueDecodeTimeVideoDecoderFactory implements VideoDecoderFact
     @Override
     public VideoCodecStatus release() {
       startMsByTsUs.clear();
+      keyTsUs.clear();
       return inner.release();
     }
 

@@ -64,7 +64,8 @@ class DoorbellOverlayService : Service() {
         val ctx = applicationContext
         val egl = webrtc.eglBase.eglBaseContext
         val watermark = cfg.cropRingWatermark
-        Thread({ RenderPathWarmup.run(ctx, egl, watermark) }, "video-path-warmup").start()
+        val smooth = cfg.smoothKeyframes
+        Thread({ RenderPathWarmup.run(ctx, egl, watermark, smooth) }, "video-path-warmup").start()
     }
 
     override fun onCreate() {
@@ -144,7 +145,8 @@ class DoorbellOverlayService : Service() {
             webrtc.release()
             webrtc = WebRtcEngine(applicationContext, cfg.softwareDecoder, cfg.minPlayoutDelayMs, cfg.fixDecodeTime)
         }
-        if (engineChanged || (cfg.cropRingWatermark && !prev.cropRingWatermark)) {
+        val drawerChanged = cfg.cropRingWatermark != prev.cropRingWatermark || cfg.smoothKeyframes != prev.smoothKeyframes
+        if (engineChanged || drawerChanged) {
             warmUpVideoPath()
         }
     }
