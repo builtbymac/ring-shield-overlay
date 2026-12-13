@@ -140,12 +140,13 @@ class MainActivity : AppCompatActivity() {
         }
         smoothBtn = tvButton("") {
             updateConfig {
-                val next = when (it.minPlayoutDelayMs) {
-                    0 -> 200
-                    in 1..250 -> 350
+                val next = when (it.playoutBufferMs) {
+                    0 -> 300
+                    in 1..380 -> 440
+                    in 381..500 -> 520
                     else -> 0
                 }
-                it.copy(minPlayoutDelayMs = next)
+                it.copy(playoutBufferMs = next)
             }
         }
 
@@ -236,11 +237,10 @@ class MainActivity : AppCompatActivity() {
         sizeBtn.text = "PiP Overlay Size : ${cfg.overlayWidthPx}×${cfg.overlayHeightPx}"
         durationBtn.text = "Auto-Dismiss Duration : ${cfg.overlayDurationSec}s"
         dotBtn.text = "Subtle Red Live Dot : ${if (cfg.showLiveDot) "ON" else "OFF (Pure Video)"}"
-        val smoothLabel = when (cfg.minPlayoutDelayMs) {
-            0 -> "0 ms (Raw / Lowest Latency)"
-            200 -> "200 ms (Fast & Smooth — Recommended)"
-            350 -> "350 ms (Extra Cushion)"
-            else -> "${cfg.minPlayoutDelayMs} ms"
+        val smoothLabel = when (cfg.playoutBufferMs) {
+            0 -> "0 ms (Direct / Lowest Latency)"
+            440 -> "440 ms (GPU Paced — Recommended)"
+            else -> "${cfg.playoutBufferMs} ms (GPU Paced)"
         }
         smoothBtn.text = "Jitter Smoothing Buffer : $smoothLabel"
     }

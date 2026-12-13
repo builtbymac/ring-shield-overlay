@@ -4,6 +4,7 @@ import android.content.Context
 import android.opengl.GLES20
 import android.util.Log
 import com.builtbymac.ringshield.R
+import com.builtbymac.ringshield.SessionDiagLog
 import java.nio.ByteBuffer
 import java.util.zip.GZIPInputStream
 
@@ -50,8 +51,7 @@ object WatermarkInpaintDrawerFactory {
         var locMask = -1
 
         fun ensureLutTexturesLoaded() {
-            if (lutLoaded) return
-            lutLoaded = true
+            if (lutLoaded && texIds[0] != 0) return
             runCatching {
                 val rawBytes = loadLutBytes(appContext) ?: return
                 if (rawBytes.size < LUT_TEX_BYTES * 3) {
@@ -59,6 +59,10 @@ object WatermarkInpaintDrawerFactory {
                     return
                 }
                 GLES20.glGenTextures(3, texIds, 0)
+                if (texIds[0] == 0) {
+                    Log.e(TAG, "glGenTextures returned 0 for watermark LUT")
+                    return
+                }
                 for (i in 0 until 3) {
                     val buf = ByteBuffer.allocateDirect(LUT_TEX_BYTES)
                     buf.put(rawBytes, i * LUT_TEX_BYTES, LUT_TEX_BYTES)
@@ -77,9 +81,14 @@ object WatermarkInpaintDrawerFactory {
                     )
                 }
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-                Log.i(TAG, "Uploaded 3 bit-exact watermark LUT textures (${LUT_W}x${LUT_H}) to GL_TEXTURE3..5")
+                lutLoaded = true
+                val msg = "Uploaded 3 bit-exact watermark LUT textures (${LUT_W}x${LUT_H}) to GL_TEXTURE3..5 (ids=${texIds[0]},${texIds[1]},${texIds[2]})"
+                Log.i(TAG, msg)
+                SessionDiagLog.log(TAG, msg)
             }.onFailure {
-                Log.e(TAG, "Failed to load watermark LUT textures: ${it.message}", it)
+                val msg = "Failed to load watermark LUT textures: ${it.message}"
+                Log.e(TAG, msg, it)
+                SessionDiagLog.log(TAG, msg)
             }
         }
 
@@ -121,6 +130,27 @@ object WatermarkInpaintDrawerFactory {
             INPAINT_FRAGMENT_SHADER,
             callbacks,
         ) {
+            // Unbind the program after each draw. GlGenericDrawer leaves it bound but unbinds the
+            // video texture, so EglRenderer's glClear at the start of the next frame makes NVIDIA's
+            // driver re-validate this large shader for that state and compile a second variant:
+            // 0.5-0.6 s with a cold shader cache, which stalled the doorbell video right after its
+            // first frame (simpleperf on the Shield, 10 Dec 2026: glClear -> __glGF100Validate ->
+            // __glGF100CompileFragmentProgram). With no program bound, a clear validates nothing.
+            override fun drawOes(oesTextureId: Int, texMatrix: FloatArray, frameWidth: Int, frameHeight: Int, viewportX: Int, viewportY: Int, viewportWidth: Int, viewportHeight: Int) {
+                super.drawOes(oesTextureId, texMatrix, frameWidth, frameHeight, viewportX, viewportY, viewportWidth, viewportHeight)
+                GLES20.glUseProgram(0)
+            }
+
+            override fun drawRgb(textureId: Int, texMatrix: FloatArray, frameWidth: Int, frameHeight: Int, viewportX: Int, viewportY: Int, viewportWidth: Int, viewportHeight: Int) {
+                super.drawRgb(textureId, texMatrix, frameWidth, frameHeight, viewportX, viewportY, viewportWidth, viewportHeight)
+                GLES20.glUseProgram(0)
+            }
+
+            override fun drawYuv(yuvTextures: IntArray, texMatrix: FloatArray, frameWidth: Int, frameHeight: Int, viewportX: Int, viewportY: Int, viewportWidth: Int, viewportHeight: Int) {
+                super.drawYuv(yuvTextures, texMatrix, frameWidth, frameHeight, viewportX, viewportY, viewportWidth, viewportHeight)
+                GLES20.glUseProgram(0)
+            }
+
             override fun release() {
                 if (texIds[0] != 0) {
                     runCatching { GLES20.glDeleteTextures(3, texIds, 0) }
@@ -259,7 +289,7 @@ object WatermarkInpaintDrawerFactory {
         "  highp float maxD = max(max(max(d0, d1), max(d2, d3)), max(d4, max(d5, d6)));\n" +
         "  highp float edgeX = clamp(min(x - x0, x1 - x) / 3.0, 0.0, 1.0);\n" +
         "  highp float edgeY = clamp(min(y - y0, y1 - y) / 2.5, 0.0, 1.0);\n" +
-        "  highp float strokeMask = smoothstep(0.08, 0.17, maxD) * min(edgeX, edgeY);\n" +
+        "  highp float strokeMask = smoothstep(0.05, 0.13, maxD) * min(edgeX, edgeY);\n" +
         "  return mix(base, bg, strokeMask);\n" +
         "}\n" +
         "\n" +
@@ -271,10 +301,10 @@ object WatermarkInpaintDrawerFactory {
         "\n" +
         "  if (x >= 14.0 && x < 142.0 && y >= 14.0 && y < 102.0) {\n" +
         "    col = inpaintRingLut(col, x, y, x - 14.0, y - 14.0);\n" +
-        "  } else if (x >= 952.0 && x <= 1165.0 && y >= 15.0 && y <= 41.0) {\n" +
-        "    col = inpaintTextBandAdaptive(col, x, y, 952.0, 1165.0, 15.0, 41.0, 13.0, 42.0);\n" +
-        "  } else if (x >= 952.0 && x <= 1279.0 && y >= 41.0 && y <= 72.0) {\n" +
-        "    col = inpaintTextBandAdaptive(col, x, y, 952.0, 1279.0, 41.0, 72.0, 40.0, 74.0);\n" +
+        "  } else if (x >= 952.0 && x <= 1200.0 && y >= 15.0 && y <= 41.0) {\n" +
+        "    col = inpaintTextBandAdaptive(col, x, y, 952.0, 1200.0, 15.0, 41.0, 13.0, 42.0);\n" +
+        "  } else if (x >= 952.0 && x <= 1279.0 && y >= 41.0 && y <= 74.0) {\n" +
+        "    col = inpaintTextBandAdaptive(col, x, y, 952.0, 1279.0, 41.0, 74.0, 40.0, 76.0);\n" +
         "  } else if (x >= 1014.0 && x <= 1266.0 && y >= 679.0 && y <= 705.0) {\n" +
         "    col = inpaintTextBandAdaptive(col, x, y, 1014.0, 1266.0, 679.0, 705.0, 677.0, 706.0);\n" +
         "  }\n" +

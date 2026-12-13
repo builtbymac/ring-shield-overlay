@@ -31,10 +31,33 @@ data class PocConfig(
     val includeAudioTransceiver: Boolean = true,
     val iceGatherBudgetMs: Long = 1500L,
     val prewarmTtlMs: Long = 45_000L,
-    val minPlayoutDelayMs: Int = 200,
+    /**
+     * Minimum WebRTC playout delay (NACK retransmission window).
+     *
+     * Jitter smoothing itself is now handled in [PacedVideoRenderer] via a GPU FBO ring buffer
+     * (`playoutBufferMs`), which is immune to Ring's ~2 s opening pre-roll bursts that otherwise
+     * poison WebRTC's `TimestampExtrapolator` and collapse its internal jitter buffer to 75-169 ms.
+     */
+    val minPlayoutDelayMs: Int = 100,
+    /**
+     * GPU PTS-paced playout buffer depth in ms (0 disables pacing and renders directly).
+     * Frame #1 is always shown immediately; subsequent frames smoothly maintain this cushion so
+     * 200-350 ms late keyframes and rollover bursts play with zero stutter.
+     */
+    val playoutBufferMs: Int = 440,
     val cropRingWatermark: Boolean = true,
     val showLiveDot: Boolean = false,
     val showCountdownBar: Boolean = false,
+    /**
+     * Keep-alive: start the replacement WHEP session this long after the current one was requested.
+     * Ring stops sending video ~21-22 s into each session (measured on the Shield, 10 Dec 2026) and a
+     * replacement takes ~2-3 s to deliver its first frame, so this must be well under 19 s.
+     */
+    val rolloverAfterMs: Long = 15_000L,
+    /** Report each frame's real decode time to WebRTC (stock timing goes wrong on the Shield and makes some sessions ~1 fps). */
+    val fixDecodeTime: Boolean = true,
+    /** Hide the 2-second texture pulse from Ring's soft keyframes (KeyframeSmoothingDrawer; needs fixDecodeTime). */
+    val smoothKeyframes: Boolean = true,
 )
 
 object ConfigStore {
@@ -72,10 +95,14 @@ object ConfigStore {
                 includeAudioTransceiver = json.optBoolean("includeAudioTransceiver", true),
                 iceGatherBudgetMs = json.optLong("iceGatherBudgetMs", 1500L).coerceIn(50L, 5000L),
                 prewarmTtlMs = json.optLong("prewarmTtlMs", 45_000L).coerceIn(5_000L, 90_000L),
-                minPlayoutDelayMs = json.optInt("minPlayoutDelayMs", 200).coerceIn(0, 1500),
+                minPlayoutDelayMs = json.optInt("minPlayoutDelayMs", 100).coerceIn(0, 1500),
+                playoutBufferMs = json.optInt("playoutBufferMs", 440).coerceIn(0, 800),
                 cropRingWatermark = json.optBoolean("cropRingWatermark", true),
                 showLiveDot = json.optBoolean("showLiveDot", false),
                 showCountdownBar = json.optBoolean("showCountdownBar", false),
+                rolloverAfterMs = json.optLong("rolloverAfterMs", 15_000L).coerceIn(8_000L, 28_000L),
+                fixDecodeTime = json.optBoolean("fixDecodeTime", true),
+                smoothKeyframes = json.optBoolean("smoothKeyframes", true),
             )
         } catch (ex: Throwable) {
             Log.e(TAG, "Failed to parse ${file.absolutePath}: ${ex.message}")
@@ -102,9 +129,13 @@ object ConfigStore {
                 put("iceGatherBudgetMs", cfg.iceGatherBudgetMs)
                 put("prewarmTtlMs", cfg.prewarmTtlMs)
                 put("minPlayoutDelayMs", cfg.minPlayoutDelayMs)
+                put("playoutBufferMs", cfg.playoutBufferMs)
                 put("cropRingWatermark", cfg.cropRingWatermark)
                 put("showLiveDot", cfg.showLiveDot)
                 put("showCountdownBar", cfg.showCountdownBar)
+                put("rolloverAfterMs", cfg.rolloverAfterMs)
+                put("fixDecodeTime", cfg.fixDecodeTime)
+                put("smoothKeyframes", cfg.smoothKeyframes)
             }
             file.writeText(json.toString(2) + "\n", Charsets.UTF_8)
         }.onFailure { Log.e(TAG, "Failed to save ${file.absolutePath}: ${it.message}") }
