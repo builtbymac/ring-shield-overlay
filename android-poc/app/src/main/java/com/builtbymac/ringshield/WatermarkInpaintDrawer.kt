@@ -4,6 +4,7 @@ import android.content.Context
 import android.opengl.GLES20
 import android.util.Log
 import com.builtbymac.ringshield.R
+import com.builtbymac.ringshield.SessionDiagLog
 import java.nio.ByteBuffer
 import java.util.zip.GZIPInputStream
 
@@ -81,9 +82,13 @@ object WatermarkInpaintDrawerFactory {
                 }
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
                 lutLoaded = true
-                Log.i(TAG, "Uploaded 3 bit-exact watermark LUT textures (${LUT_W}x${LUT_H}) to GL_TEXTURE3..5")
+                val msg = "Uploaded 3 bit-exact watermark LUT textures (${LUT_W}x${LUT_H}) to GL_TEXTURE3..5 (ids=${texIds[0]},${texIds[1]},${texIds[2]})"
+                Log.i(TAG, msg)
+                SessionDiagLog.log(TAG, msg)
             }.onFailure {
-                Log.e(TAG, "Failed to load watermark LUT textures: ${it.message}", it)
+                val msg = "Failed to load watermark LUT textures: ${it.message}"
+                Log.e(TAG, msg, it)
+                SessionDiagLog.log(TAG, msg)
             }
         }
 

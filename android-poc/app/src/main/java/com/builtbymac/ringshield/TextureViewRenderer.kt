@@ -108,7 +108,9 @@ class TextureViewRenderer(context: Context) : TextureView(context),
             hasReceivedWebRtcFrame = true
             val w = frame.rotatedWidth
             val h = frame.rotatedHeight
-            Log.i(TAG, "First WebRTC video frame received (${w}x${h})")
+            val firstMsg = "First WebRTC video frame received (${w}x${h}, rot=${frame.rotation})"
+            Log.i(TAG, firstMsg)
+            SessionDiagLog.log(TAG, firstMsg)
             onResolutionChanged?.invoke(w, h)
         } else if (lastFrameWallNs != 0L) {
             val wallDt = (nowNs - lastFrameWallNs) / 1_000_000f
@@ -117,7 +119,9 @@ class TextureViewRenderer(context: Context) : TextureView(context),
             if (wallDt >= GAP_LOG_MS) {
                 // pts close to wall: the camera sent no frames in between. pts ~40 ms: the frame
                 // was due but arrived late (network, jitter buffer too thin, or the Shield).
-                Log.i(TAG, "FRAME_GAP wall=%.0f pts=%.0f".format(wallDt, ptsDt))
+                val gapMsg = "FRAME_GAP wall=%.0f pts=%.0f".format(wallDt, ptsDt)
+                Log.i(TAG, gapMsg)
+                SessionDiagLog.log(TAG, gapMsg)
             }
             if (wallDt >= STALL_LOG_MS) {
                 Log.w(TAG, "VIDEO_STALL no frame for %.0f ms".format(wallDt))

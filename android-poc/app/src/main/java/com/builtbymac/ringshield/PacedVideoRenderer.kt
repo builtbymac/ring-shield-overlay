@@ -447,7 +447,9 @@ class PacedVideoRenderer(private val name: String) {
             val outDtMs = (nowNs - lastPresentWallNs) / 1_000_000f
             val ptsMs = presentedPtsDtNs / 1_000_000f
             if (outDtMs >= OUT_GAP_LOG_MS) {
-                Log.i(TAG, "OUT_GAP wall=%.0f pts=%.0f bufMs=%.0f q=%d".format(outDtMs, ptsMs, bufMs, queuedCount))
+                val msg = "OUT_GAP wall=%.0f pts=%.0f bufMs=%.0f q=%d".format(outDtMs, ptsMs, bufMs, queuedCount)
+                Log.i(TAG, msg)
+                SessionDiagLog.log(TAG, msg)
             }
             if (outStatCount < outWallDtsMs.size) {
                 outWallDtsMs[outStatCount] = outDtMs
@@ -530,23 +532,22 @@ class PacedVideoRenderer(private val name: String) {
         val bufSorted = outBufDepthsMs.copyOf(n).apply { sort() }
         val bursts = dtSorted.count { it < 12f }
         val stalls = dtSorted.count { it > 75f }
-        Log.i(
-            TAG,
-            "PACE_STATS n=%d outDt(min/p50/p95/max)=%.1f/%.1f/%.1f/%.1fms(b=%d,s=%d) bufMs(min/p50/max)=%.0f/%.0f/%.0f underruns=%d burstDrops=%d".format(
-                n,
-                dtSorted.first(),
-                dtSorted[n / 2],
-                dtSorted[(n * 95 / 100).coerceAtMost(n - 1)],
-                dtSorted.last(),
-                bursts,
-                stalls,
-                bufSorted.first(),
-                bufSorted[n / 2],
-                bufSorted.last(),
-                underrunCount,
-                burstDropCount,
-            )
+        val summary = "PACE_STATS n=%d outDt(min/p50/p95/max)=%.1f/%.1f/%.1f/%.1fms(b=%d,s=%d) bufMs(min/p50/max)=%.0f/%.0f/%.0f underruns=%d burstDrops=%d".format(
+            n,
+            dtSorted.first(),
+            dtSorted[n / 2],
+            dtSorted[(n * 95 / 100).coerceAtMost(n - 1)],
+            dtSorted.last(),
+            bursts,
+            stalls,
+            bufSorted.first(),
+            bufSorted[n / 2],
+            bufSorted.last(),
+            underrunCount,
+            burstDropCount,
         )
+        Log.i(TAG, summary)
+        SessionDiagLog.log(TAG, summary)
         outStatCount = 0
         underrunCount = 0
         burstDropCount = 0
@@ -624,7 +625,7 @@ class PacedVideoRenderer(private val name: String) {
 
     private companion object {
         const val TAG = "PacedVideoRenderer"
-        const val RING_SLOTS = 24
+        const val RING_SLOTS = 18
         const val BURST_HEADROOM_MS = 220
         const val MIN_PTS_DT_NS = 10_000_000L
         // Cap single-frame PTS jumps so dropped/skipped frames on the camera or in WebRTC don't

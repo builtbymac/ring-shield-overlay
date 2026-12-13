@@ -303,6 +303,14 @@ class DoorbellOverlayService : Service() {
             relayRxTsMs = event.relayRxTsMs,
         )
 
+        SessionDiagLog.startSession(
+            applicationContext,
+            realRing = !event.synthetic,
+            header = "event=${event.eventType} synthetic=${event.synthetic} fs=$startFullscreen prewarm=${freshPrewarm != null} " +
+                "crop=${cfg.cropRingWatermark} smooth=${cfg.smoothKeyframes} swDec=${cfg.softwareDecoder} " +
+                "minDelay=${cfg.minPlayoutDelayMs} paceBuf=${cfg.playoutBufferMs}"
+        )
+
         activeSessionJob = scope.launch {
             try {
                 val renderer = overlayManager.showOverlay(
@@ -657,15 +665,14 @@ class DoorbellOverlayService : Service() {
                 val jbMs = if (d("jitterBufferEmittedCount") > 0) d("jitterBufferDelay") / d("jitterBufferEmittedCount") * 1000 else 0.0
                 val decMs = if (d("framesDecoded") > 0) d("totalDecodeTime") / d("framesDecoded") * 1000 else 0.0
                 val age = if (startedAt != 0L) (SystemClock.elapsedRealtime() - startedAt) / 1000.0 else -1.0
-                Log.i(
-                    TAG,
-                    "RTC_SAMPLE sess=%d age=%.1fs 2s: recv=%.0f dec=%.0f drop=%.0f key=%.0f pkts=%.0f kB=%.0f lost=%.0f nack=%.0f pli=%.0f fir=%.0f freezes=%.0f jb=%.0fms decT=%.1fms | %s".format(
-                        thisSession, age, d("framesReceived"), d("framesDecoded"), d("framesDropped"),
-                        d("keyFramesDecoded"), d("packetsReceived"), d("bytesReceived") / 1000, d("packetsLost"),
-                        d("nackCount"), d("pliCount"), d("firCount"), d("freezeCount"), jbMs, decMs,
-                        if (prev.isEmpty()) desc else "",
-                    )
+                val sampleLine = "RTC_SAMPLE sess=%d age=%.1fs 2s: recv=%.0f dec=%.0f drop=%.0f key=%.0f pkts=%.0f kB=%.0f lost=%.0f nack=%.0f pli=%.0f fir=%.0f freezes=%.0f jb=%.0fms decT=%.1fms | %s".format(
+                    thisSession, age, d("framesReceived"), d("framesDecoded"), d("framesDropped"),
+                    d("keyFramesDecoded"), d("packetsReceived"), d("bytesReceived") / 1000, d("packetsLost"),
+                    d("nackCount"), d("pliCount"), d("firCount"), d("freezeCount"), jbMs, decMs,
+                    if (prev.isEmpty()) desc else "",
                 )
+                Log.i(TAG, sampleLine)
+                SessionDiagLog.log(TAG, sampleLine)
                 prev = nums
             }
         }
