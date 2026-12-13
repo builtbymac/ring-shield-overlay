@@ -48,7 +48,7 @@ data class PrewarmedOffer(
 class WebRtcEngine(
     private val context: Context,
     private val softwareDecoder: Boolean,
-    private val minPlayoutDelayMs: Int = 350,
+    private val minPlayoutDelayMs: Int = 100,
     private val fixDecodeTime: Boolean = true,
 ) {
     val eglBase: EglBase = EglBase.create()

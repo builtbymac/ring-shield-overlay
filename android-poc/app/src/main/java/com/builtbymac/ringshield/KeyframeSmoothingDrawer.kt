@@ -52,6 +52,9 @@ class KeyframeSmoothingDrawer(private val inner: RendererCommon.GlDrawer) : Rend
         keyframes.incrementAndGet()
     }
 
+    /** Target FBO for the final output blit (0 = default screen framebuffer). GL thread only. */
+    @JvmField var targetFbo: Int = 0
+
     // Everything below runs on the renderer's GL thread.
     private var seenKeyframes = 0
     private var framesSinceKeyframe = Int.MAX_VALUE / 2
@@ -130,11 +133,14 @@ class KeyframeSmoothingDrawer(private val inner: RendererCommon.GlDrawer) : Rend
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
 
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targetFbo)
         blit.drawRgb(tex[next], identity, fw, fh, vx, vy, vw, vh)
         // Leave no program bound (see the watermark drawer: a bound program makes the next
         // frame's glClear recompile it on NVIDIA's driver).
         GLES20.glUseProgram(0)
+        if (targetFbo != 0) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        }
         history = next
         hasHistory = true
     }
@@ -166,6 +172,7 @@ class KeyframeSmoothingDrawer(private val inner: RendererCommon.GlDrawer) : Rend
     }
 
     private fun createTargets(w: Int, h: Int, useHalfFloat: Boolean): Boolean {
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glGenTextures(3, tex, 0)
         GLES20.glGenFramebuffers(3, fbo, 0)
         for (i in 0 until 3) {

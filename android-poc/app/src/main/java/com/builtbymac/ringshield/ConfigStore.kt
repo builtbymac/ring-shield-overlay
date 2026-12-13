@@ -32,13 +32,19 @@ data class PocConfig(
     val iceGatherBudgetMs: Long = 1500L,
     val prewarmTtlMs: Long = 45_000L,
     /**
-     * Minimum WebRTC playout delay. Each keep-alive session after the first starts with Ring
-     * sending its last ~2 s of video in a burst, which leaves WebRTC's buffer thinner than this
-     * number, and every 2 s keyframe then arrives late. 150 s of fullscreen per value on the
-     * Shield (10 Dec 2026), stalls from late frames: 300 ms 18, 350 ms 9, 400 ms 7, 450 ms 2-3,
-     * 475 ms 1, 500 ms 0-2. 450 is the lowest value past that knee.
+     * Minimum WebRTC playout delay (NACK retransmission window).
+     *
+     * Jitter smoothing itself is now handled in [PacedVideoRenderer] via a GPU FBO ring buffer
+     * (`playoutBufferMs`), which is immune to Ring's ~2 s opening pre-roll bursts that otherwise
+     * poison WebRTC's `TimestampExtrapolator` and collapse its internal jitter buffer to 75-169 ms.
      */
-    val minPlayoutDelayMs: Int = 450,
+    val minPlayoutDelayMs: Int = 100,
+    /**
+     * GPU PTS-paced playout buffer depth in ms (0 disables pacing and renders directly).
+     * Frame #1 is always shown immediately; subsequent frames smoothly maintain this cushion so
+     * 200-350 ms late keyframes and rollover bursts play with zero stutter.
+     */
+    val playoutBufferMs: Int = 440,
     val cropRingWatermark: Boolean = true,
     val showLiveDot: Boolean = false,
     val showCountdownBar: Boolean = false,
@@ -89,7 +95,8 @@ object ConfigStore {
                 includeAudioTransceiver = json.optBoolean("includeAudioTransceiver", true),
                 iceGatherBudgetMs = json.optLong("iceGatherBudgetMs", 1500L).coerceIn(50L, 5000L),
                 prewarmTtlMs = json.optLong("prewarmTtlMs", 45_000L).coerceIn(5_000L, 90_000L),
-                minPlayoutDelayMs = json.optInt("minPlayoutDelayMs", 450).coerceIn(0, 1500),
+                minPlayoutDelayMs = json.optInt("minPlayoutDelayMs", 100).coerceIn(0, 1500),
+                playoutBufferMs = json.optInt("playoutBufferMs", 440).coerceIn(0, 800),
                 cropRingWatermark = json.optBoolean("cropRingWatermark", true),
                 showLiveDot = json.optBoolean("showLiveDot", false),
                 showCountdownBar = json.optBoolean("showCountdownBar", false),
@@ -122,6 +129,7 @@ object ConfigStore {
                 put("iceGatherBudgetMs", cfg.iceGatherBudgetMs)
                 put("prewarmTtlMs", cfg.prewarmTtlMs)
                 put("minPlayoutDelayMs", cfg.minPlayoutDelayMs)
+                put("playoutBufferMs", cfg.playoutBufferMs)
                 put("cropRingWatermark", cfg.cropRingWatermark)
                 put("showLiveDot", cfg.showLiveDot)
                 put("showCountdownBar", cfg.showCountdownBar)

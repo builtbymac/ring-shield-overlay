@@ -135,7 +135,7 @@ class DoorbellOverlayService : Service() {
     private fun reloadConfig() {
         val prev = cfg
         cfg = ConfigStore.load(this)
-        Log.i(TAG, "Reloaded config.json (corner=${cfg.corner}, size=${cfg.overlayWidthPx}x${cfg.overlayHeightPx}, dur=${cfg.overlayDurationSec}s, crop=${cfg.cropRingWatermark}, dot=${cfg.showLiveDot}, bar=${cfg.showCountdownBar}, delay=${cfg.minPlayoutDelayMs}ms)")
+        Log.i(TAG, "Reloaded config.json (corner=${cfg.corner}, size=${cfg.overlayWidthPx}x${cfg.overlayHeightPx}, dur=${cfg.overlayDurationSec}s, crop=${cfg.cropRingWatermark}, dot=${cfg.showLiveDot}, bar=${cfg.showCountdownBar}, delay=${cfg.minPlayoutDelayMs}ms, paceBuf=${cfg.playoutBufferMs}ms)")
         val engineChanged = prev.softwareDecoder != cfg.softwareDecoder ||
             prev.minPlayoutDelayMs != cfg.minPlayoutDelayMs ||
             prev.fixDecodeTime != cfg.fixDecodeTime
@@ -826,7 +826,7 @@ class DoorbellOverlayService : Service() {
         /** Cap on back-to-back early (stall / choppy) swaps before falling back to the normal schedule. */
         private const val MAX_EARLY_ROLLOVERS_IN_A_ROW = 2
         /** Swap to the new session anyway once the old one shows no frame for this long... */
-        private const val SWAP_OLD_STALLED_MS = 250L
+        private const val SWAP_OLD_STALLED_MS = 600L
         /** ...or once the old session is this old (Ring stops sending at ~21 s)... */
         private const val SWAP_DEADLINE_SESSION_AGE_MS = 19_000L
         /** ...or after waiting this long. */

@@ -7,21 +7,20 @@ import android.util.Log
 import android.view.TextureView
 import org.webrtc.DecodedKeyframes
 import org.webrtc.EglBase
-import org.webrtc.EglRenderer
-import org.webrtc.RendererCommon
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
 
 /**
- * Lightweight TextureView-backed WebRTC VideoSink using org.webrtc.EglRenderer directly.
+ * Lightweight TextureView-backed WebRTC VideoSink backed by [PacedVideoRenderer].
  *
  * Uses WatermarkInpaintDrawerFactory for real-time 60 fps mask-guided GPU watermark removal
- * with zero crop and < 0.4 ms/frame GPU cost on Nvidia Shield Pro.
+ * with zero crop and < 0.4 ms/frame GPU cost on Nvidia Shield Pro, plus GPU FBO ring-buffer
+ * PTS pacing so Ring's opening pre-roll bursts never collapse playback smoothness.
  */
 class TextureViewRenderer(context: Context) : TextureView(context),
     TextureView.SurfaceTextureListener, VideoSink {
 
-    private val eglRenderer = EglRenderer("RingOverlayRenderer")
+    private val eglRenderer = PacedVideoRenderer("RingOverlayRenderer")
     private var initialized = false
     @Volatile private var hasReceivedWebRtcFrame = false
     private var firstFrameNotified = false
@@ -65,6 +64,7 @@ class TextureViewRenderer(context: Context) : TextureView(context),
         eglContext: EglBase.Context,
         inpaintWatermarks: Boolean = true,
         smoothKeyframes: Boolean = true,
+        playoutBufferMs: Int = 440,
         onFirstFrame: () -> Unit,
         onResolutionChanged: ((Int, Int) -> Unit)? = null,
     ) {
@@ -90,16 +90,16 @@ class TextureViewRenderer(context: Context) : TextureView(context),
         if (inpaintWatermarks) Log.i(TAG, "Using WatermarkInpaintDrawer (mask-guided 4-dir GPU watermark eraser ON)")
         val drawer = createVideoDrawer(context, inpaintWatermarks, smoothKeyframes)
         smoother = drawer as? KeyframeSmoothingDrawer
-        eglRenderer.init(eglContext, EglBase.CONFIG_PLAIN, drawer)
+        eglRenderer.init(eglContext, drawer, playoutBufferMs)
         if (isAvailable && surfaceTexture != null) {
-            eglRenderer.createEglSurface(surfaceTexture)
+            eglRenderer.createEglSurface(surfaceTexture!!)
             eglRenderer.clearImage(0f, 0f, 0f, 1f)
         }
     }
 
-    /** The frames now come from another WHEP session: smooth the change like a keyframe. */
+    /** The frames now come from another WHEP session: smooth the change and bridge PTS epoch cleanly. */
     fun onStreamSwitched() {
-        smoother?.onKeyframe()
+        eglRenderer.onStreamSwitched()
     }
 
     override fun onFrame(frame: VideoFrame) {
