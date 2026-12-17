@@ -63,12 +63,12 @@ class PacedVideoRenderer(private val name: String) {
     private val pendingLock = Any()
     private var pendingFrame: VideoFrame? = null
 
-    // GL-thread-only state: 20-slot RGBA8 ring buffer.
+    // GL-thread-only state: 18-slot RGBA8 ring buffer (each slot allocated lazily on first use).
     private val ringFbo = IntArray(RING_SLOTS)
     private val ringTex = IntArray(RING_SLOTS)
     private var ringW = 0
     private var ringH = 0
-    private var ringReady = false
+    private var allocatedSlots = 0
 
     private val slotPtsDtNs = LongArray(RING_SLOTS)
     private var ringHead = 0
@@ -306,7 +306,23 @@ class PacedVideoRenderer(private val name: String) {
                 return
             }
 
-            if (!ensureRingTargets(fw, fh)) {
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            val ptsDtNs = computePtsDtNs(frame.timestampNs)
+
+            // Reset ring buffer cleanly if Ring switched resolution (e.g. 720p <-> 1080p)
+            if (ringW != fw || ringH != fh) {
+                releaseRingTargets()
+                ringW = fw
+                ringH = fh
+            }
+
+            // Keep at most RING_SLOTS - 2 queued so we never overwrite `lastPresentedSlot` or `ringHead`.
+            while (queuedCount >= RING_SLOTS - 2) {
+                dropHeadSlot()
+            }
+
+            val slot = ringTail
+            if (!ensureRingSlot(slot, fw, fh)) {
                 // Fallback: draw straight to screen if FBO allocation failed
                 if (!hasWindowSurface || !egl.hasSurface()) return
                 smoother?.targetFbo = 0
@@ -319,17 +335,6 @@ class PacedVideoRenderer(private val name: String) {
                 return
             }
 
-            val nowNs = SystemClock.elapsedRealtimeNanos()
-            val ptsDtNs = computePtsDtNs(frame.timestampNs)
-
-            // If the ring buffer is completely full, drop oldest queued frame BEFORE overwriting.
-            // Reserve 1 slot for `lastPresentedSlot`? No: ringTail != ringHead when queuedCount < RING_SLOTS.
-            // Keep at most RING_SLOTS - 2 queued so we never overwrite `lastPresentedSlot` or `ringHead`.
-            while (queuedCount >= RING_SLOTS - 2) {
-                dropHeadSlot()
-            }
-
-            val slot = ringTail
             buildDrawMatrix(fw, fh)
 
             // Render watermark removal + keyframe smoothing directly into ringFbo[slot].
@@ -571,51 +576,60 @@ class PacedVideoRenderer(private val name: String) {
         drawMatrix.preTranslate(-0.5f, -0.5f)
     }
 
-    private fun ensureRingTargets(w: Int, h: Int): Boolean {
-        if (ringReady && w == ringW && h == ringH) return true
-        releaseRingTargets()
-        ringW = w
-        ringH = h
+    private fun ensureRingSlot(slot: Int, w: Int, h: Int): Boolean {
+        if (ringFbo[slot] != 0) return true
+        val t = IntArray(1)
+        val f = IntArray(1)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glGenTextures(RING_SLOTS, ringTex, 0)
-        GLES20.glGenFramebuffers(RING_SLOTS, ringFbo, 0)
-        for (i in 0 until RING_SLOTS) {
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ringTex[i])
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
-                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null,
-            )
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, ringFbo[i])
-            GLES20.glFramebufferTexture2D(
-                GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
-                GLES20.GL_TEXTURE_2D, ringTex[i], 0,
-            )
-            val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
-            if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-                Log.e(TAG, "Ring FBO $i incomplete (${w}x$h): status=$status")
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-                releaseRingTargets()
-                return false
-            }
+        GLES20.glGenTextures(1, t, 0)
+        GLES20.glGenFramebuffers(1, f, 0)
+        if (t[0] == 0 || f[0] == 0) {
+            if (f[0] != 0) GLES20.glDeleteFramebuffers(1, f, 0)
+            if (t[0] != 0) GLES20.glDeleteTextures(1, t, 0)
+            return false
         }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t[0])
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null,
+        )
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, f[0])
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D, t[0], 0,
+        )
+        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-        ringReady = true
-        Log.i(TAG, "Allocated $RING_SLOTS GPU pacing ring targets (${w}x$h RGBA8)")
+        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            Log.e(TAG, "Ring FBO $slot incomplete (${w}x$h): status=$status")
+            GLES20.glDeleteFramebuffers(1, f, 0)
+            GLES20.glDeleteTextures(1, t, 0)
+            return false
+        }
+        ringTex[slot] = t[0]
+        ringFbo[slot] = f[0]
+        allocatedSlots++
+        if (allocatedSlots == 1) {
+            Log.i(TAG, "Lazy GPU pacing ring active (${w}x$h RGBA8, max $RING_SLOTS slots)")
+        }
         return true
     }
 
     private fun releaseRingTargets() {
-        if (ringFbo[0] != 0) GLES20.glDeleteFramebuffers(RING_SLOTS, ringFbo, 0)
-        if (ringTex[0] != 0) GLES20.glDeleteTextures(RING_SLOTS, ringTex, 0)
+        for (i in 0 until RING_SLOTS) {
+            if (ringFbo[i] != 0) GLES20.glDeleteFramebuffers(1, ringFbo, i)
+            if (ringTex[i] != 0) GLES20.glDeleteTextures(1, ringTex, i)
+        }
         ringFbo.fill(0)
         ringTex.fill(0)
-        ringReady = false
+        ringW = 0
+        ringH = 0
+        allocatedSlots = 0
         ringHead = 0
         ringTail = 0
         queuedCount = 0

@@ -24,7 +24,7 @@ Built on the **Official Ring Partner API (WebRTC WHEP + Webhooks)**, a lightweig
 ## Features
 
 - **Direct WebRTC (Ring ↔ Shield Pro):** Uses the official Ring Partner WHEP endpoint with zero transcoding, zero RTSP/HLS hops, and hardware H.264 decoding (`OMX.Nvidia.h264.decode`).
-- **4K Dolby Vision & HDR Safe:** `TextureView`-backed WebRTC renderer (`TextureViewRenderer` on `org.webrtc.EglRenderer`) composites cleanly over **4K Dolby Vision Profile 7**, HDR10, Netflix, YouTube, and Live TV without HDMI mode switches or transparent surface punch-through.
+- **4K Dolby Vision & HDR Safe + Burst-Proof GPU Pacing:** `TextureView`-backed WebRTC renderer (`PacedVideoRenderer` with lazy GPU FBO ring-buffer PTS pacing and `KeyframeSmoothingDrawer`) composites cleanly over **4K Dolby Vision Profile 7**, HDR10, Netflix, YouTube, and Live TV without HDMI mode switches or stutter from Ring's opening pre-roll bursts, and seamlessly rolls over WHEP sessions every 15 s for continuous viewing.
 - **Motion-Triggered Pipeline Pre-Warming (`MOTION_PREWARM`):** On `motion_detected`, the Shield locally pre-creates its `PeerConnection` and finishes STUN ICE gathering with **zero extra doorbell wake-ups or battery drain**. When `button_press` arrives, the ready SDP offer posts to WHEP in `<1 ms`.
 - **Apple tvOS-Style Smoked-Glass Control Dock:**
   - High-contrast dark smoked-glass capsule (`[ Audio | ✕ ]` in PiP, `[ Audio | PiP | ✕ ]` in Fullscreen) readable over bright daytime skies and night scenes alike.
@@ -33,7 +33,7 @@ Built on the **Official Ring Partner API (WebRTC WHEP + Webhooks)**, a lightweig
 - **Zero-Interruption Audio & Smart Media Control:**
   - Starts **muted** so foreground playback is never interrupted when someone rings or walks past.
   - Unmuting cleanly **pauses** VOD players (and silently mutes Live TV apps via per-package ADB `appops PLAY_AUDIO`), then automatically resumes/unmutes when muted or dismissed.
-- **Zero-Crop GPU Watermark Erasure (`< 0.4 ms/frame`):** Custom OpenGL ES 2.0 `WatermarkInpaintDrawer` using a compressed 4-direction boundary LUT and adaptive 9-slope stroke inpainter to cleanly remove Ring Partner API corner watermarks with `0%` frame crop.
+- **Zero-Crop GPU Watermark Erasure (`< 0.4 ms/frame`, 720p & 1080p):** Resolution-independent OpenGL ES 2.0 `WatermarkInpaintDrawer` using a compressed 4-direction boundary LUT and adaptive 9-slope stroke inpainter to cleanly remove Ring Partner API corner watermarks across dynamic 720p/1080p streams with `0%` frame crop.
 - **Built-In Local Amazon Alexa Integration (No Cloud Skill Required):** The relay runs a local Philips Hue Bridge v1 emulator (port `80` + UPnP SSDP) exposing **Front Door View** (PiP) and **Front Door Fullscreen** directly to Echo devices on your LAN with two-way WebSocket state sync.
 - **24/7 Home Server / Raspberry Pi Ready:** Auto-refreshing Ring OAuth tokens, LAN-only endpoint enforcement (Cloudflare Tunnel only exposes `/api/webhook` publicly), and automatic LAN WebSocket reconnect + WHEP retry hardening.
 
@@ -132,7 +132,8 @@ Push `/sdcard/Android/data/com.builtbymac.ringshield/files/config.json`:
   "includeAudioTransceiver": true,
   "iceGatherBudgetMs": 1500,
   "prewarmTtlMs": 45000,
-  "minPlayoutDelayMs": 450,
+  "minPlayoutDelayMs": 100,
+  "playoutBufferMs": 440,
   "cropRingWatermark": true,
   "showLiveDot": false,
   "showCountdownBar": false
