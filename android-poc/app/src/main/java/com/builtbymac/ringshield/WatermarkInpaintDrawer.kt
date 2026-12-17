@@ -49,6 +49,7 @@ object WatermarkInpaintDrawerFactory {
         var locLut0 = -1
         var locLut1 = -1
         var locMask = -1
+        var locFrameSize = -1
 
         fun ensureLutTexturesLoaded() {
             if (lutLoaded && texIds[0] != 0) return
@@ -98,6 +99,7 @@ object WatermarkInpaintDrawerFactory {
                 locLut0 = shader.getUniformLocation("u_wm_lut0")
                 locLut1 = shader.getUniformLocation("u_wm_lut1")
                 locMask = shader.getUniformLocation("u_wm_mask")
+                locFrameSize = shader.getUniformLocation("u_frame_size")
 
                 if (locLut0 >= 0) GLES20.glUniform1i(locLut0, 3)
                 if (locLut1 >= 0) GLES20.glUniform1i(locLut1, 4)
@@ -113,6 +115,11 @@ object WatermarkInpaintDrawerFactory {
                 viewportHeight: Int,
             ) {
                 ensureLutTexturesLoaded()
+                if (locFrameSize >= 0) {
+                    val fw = if (frameWidth > 0) frameWidth.toFloat() else 1280f
+                    val fh = if (frameHeight > 0) frameHeight.toFloat() else 720f
+                    GLES20.glUniform2f(locFrameSize, fw, fh)
+                }
                 if (texIds[0] != 0) {
                     GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
                     GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texIds[0])
@@ -169,67 +176,75 @@ object WatermarkInpaintDrawerFactory {
         "attribute vec4 in_pos;\n" +
         "attribute vec4 in_tc;\n" +
         "uniform mat4 tex_mat;\n" +
+        "uniform highp vec2 u_frame_size;\n" +
         "void main() {\n" +
         "  gl_Position = in_pos;\n" +
         "  tc = (tex_mat * in_tc).xy;\n" +
-        "  v_px = vec2(in_tc.x * 1280.0, (1.0 - in_tc.y) * 720.0);\n" +
+        "  v_px = vec2(in_tc.x * u_frame_size.x, (1.0 - in_tc.y) * u_frame_size.y);\n" +
         "  highp vec2 tc_tl = (tex_mat * vec4(0.0, 1.0, 0.0, 1.0)).xy;\n" +
         "  highp vec2 tc_tr = (tex_mat * vec4(1.0, 1.0, 0.0, 1.0)).xy;\n" +
         "  highp vec2 tc_bl = (tex_mat * vec4(0.0, 0.0, 0.0, 1.0)).xy;\n" +
-        "  v_dx = (tc_tr - tc_tl) / 1280.0;\n" +
-        "  v_dy = (tc_bl - tc_tl) / 720.0;\n" +
+        "  v_dx = (tc_tr - tc_tl) / u_frame_size.x;\n" +
+        "  v_dy = (tc_bl - tc_tl) / u_frame_size.y;\n" +
         "}\n"
 
     private const val INPAINT_FRAGMENT_SHADER =
         "varying highp vec2 v_px;\n" +
         "varying highp vec2 v_dx;\n" +
         "varying highp vec2 v_dy;\n" +
+        "uniform highp vec2 u_frame_size;\n" +
         "uniform sampler2D u_wm_lut0;\n" +
         "uniform sampler2D u_wm_lut1;\n" +
         "uniform sampler2D u_wm_mask;\n" +
         "\n" +
         "vec4 samplePx(highp float px, highp float py) {\n" +
-        "  highp float cx = clamp(px, 0.5, 1279.5);\n" +
-        "  highp float cy = clamp(py, 0.5, 719.5);\n" +
+        "  highp float cx = clamp(px, 0.5, u_frame_size.x - 0.5);\n" +
+        "  highp float cy = clamp(py, 0.5, u_frame_size.y - 0.5);\n" +
         "  return sample(tc + (cx - v_px.x) * v_dx + (cy - v_px.y) * v_dy);\n" +
         "}\n" +
         "\n" +
-        "vec3 inpaintRingLut(vec3 base, highp float x, highp float y, highp float ax, highp float ay) {\n" +
+        "vec3 inpaintRingLut(vec3 base, highp float x, highp float y, highp float ax, highp float ay, highp float sc) {\n" +
+        "  if (ax < 0.0 || ax >= 324.0 || ay < 0.0 || ay >= 160.0) return base;\n" +
         "  highp vec2 lutUv = vec2((ax + 0.5) / 324.0, (ay + 0.5) / 160.0);\n" +
         "  highp float maskA = texture2D(u_wm_mask, lutUv).r;\n" +
         "  if (maskA <= 0.004) return base;\n" +
         "  highp vec4 l0 = texture2D(u_wm_lut0, lutUv) * 255.0;\n" +
         "  highp vec4 l1 = texture2D(u_wm_lut1, lutUv) * 255.0;\n" +
+        "  highp float pad = 2.0 * sc;\n" +
         "\n" +
         "  vec3 col0 = base; highp float cost0 = 999.0;\n" +
         "  if (l0.r >= 0.5 && l0.g >= 0.5) {\n" +
-        "    vec3 a = 0.55 * samplePx(x + l0.r, y).rgb + 0.45 * samplePx(x + l0.r + 2.0, y).rgb;\n" +
-        "    vec3 b = 0.55 * samplePx(x - l0.g, y).rgb + 0.45 * samplePx(x - l0.g - 2.0, y).rgb;\n" +
+        "    highp float dr = l0.r * sc; highp float dg = l0.g * sc;\n" +
+        "    vec3 a = 0.55 * samplePx(x + dr, y).rgb + 0.45 * samplePx(x + dr + pad, y).rgb;\n" +
+        "    vec3 b = 0.55 * samplePx(x - dg, y).rgb + 0.45 * samplePx(x - dg - pad, y).rgb;\n" +
         "    col0 = mix(b, a, l0.g / (l0.r + l0.g));\n" +
         "    cost0 = length(a - b) + (l0.r + l0.g) * 0.003;\n" +
         "  }\n" +
         "  vec3 col1 = base; highp float cost1 = 999.0;\n" +
         "  if (l0.b >= 0.5 && l0.a >= 0.5) {\n" +
-        "    vec3 a = 0.55 * samplePx(x + 0.643 * l0.b, y - 0.766 * l0.b).rgb\n" +
-        "           + 0.45 * samplePx(x + 0.643 * (l0.b + 2.0), y - 0.766 * (l0.b + 2.0)).rgb;\n" +
-        "    vec3 b = 0.55 * samplePx(x - 0.643 * l0.a, y + 0.766 * l0.a).rgb\n" +
-        "           + 0.45 * samplePx(x - 0.643 * (l0.a + 2.0), y + 0.766 * (l0.a + 2.0)).rgb;\n" +
+        "    highp float db = l0.b * sc; highp float da = l0.a * sc;\n" +
+        "    vec3 a = 0.55 * samplePx(x + 0.643 * db, y - 0.766 * db).rgb\n" +
+        "           + 0.45 * samplePx(x + 0.643 * (db + pad), y - 0.766 * (db + pad)).rgb;\n" +
+        "    vec3 b = 0.55 * samplePx(x - 0.643 * da, y + 0.766 * da).rgb\n" +
+        "           + 0.45 * samplePx(x - 0.643 * (da + pad), y + 0.766 * (da + pad)).rgb;\n" +
         "    col1 = mix(b, a, l0.a / (l0.b + l0.a));\n" +
         "    cost1 = length(a - b) + (l0.b + l0.a) * 0.002;\n" +
         "  }\n" +
         "  vec3 col2 = base; highp float cost2 = 999.0;\n" +
         "  if (l1.r >= 0.5 && l1.g >= 0.5) {\n" +
-        "    vec3 a = 0.55 * samplePx(x, y + l1.r).rgb + 0.45 * samplePx(x, y + l1.r + 2.0).rgb;\n" +
-        "    vec3 b = 0.55 * samplePx(x, y - l1.g).rgb + 0.45 * samplePx(x, y - l1.g - 2.0).rgb;\n" +
+        "    highp float dr = l1.r * sc; highp float dg = l1.g * sc;\n" +
+        "    vec3 a = 0.55 * samplePx(x, y + dr).rgb + 0.45 * samplePx(x, y + dr + pad).rgb;\n" +
+        "    vec3 b = 0.55 * samplePx(x, y - dg).rgb + 0.45 * samplePx(x, y - dg - pad).rgb;\n" +
         "    col2 = mix(b, a, l1.g / (l1.r + l1.g));\n" +
         "    cost2 = length(a - b) + (l1.r + l1.g) * 0.003;\n" +
         "  }\n" +
         "  vec3 col3 = base; highp float cost3 = 999.0;\n" +
         "  if (l1.b >= 0.5 && l1.a >= 0.5) {\n" +
-        "    vec3 a = 0.55 * samplePx(x + 0.819 * l1.b, y + 0.574 * l1.b).rgb\n" +
-        "           + 0.45 * samplePx(x + 0.819 * (l1.b + 2.0), y + 0.574 * (l1.b + 2.0)).rgb;\n" +
-        "    vec3 b = 0.55 * samplePx(x - 0.819 * l1.a, y - 0.574 * l1.a).rgb\n" +
-        "           + 0.45 * samplePx(x - 0.819 * (l1.a + 2.0), y - 0.574 * (l1.a + 2.0)).rgb;\n" +
+        "    highp float db = l1.b * sc; highp float da = l1.a * sc;\n" +
+        "    vec3 a = 0.55 * samplePx(x + 0.819 * db, y + 0.574 * db).rgb\n" +
+        "           + 0.45 * samplePx(x + 0.819 * (db + pad), y + 0.574 * (db + pad)).rgb;\n" +
+        "    vec3 b = 0.55 * samplePx(x - 0.819 * da, y - 0.574 * da).rgb\n" +
+        "           + 0.45 * samplePx(x - 0.819 * (da + pad), y - 0.574 * (da + pad)).rgb;\n" +
         "    col3 = mix(b, a, l1.a / (l1.b + l1.a));\n" +
         "    cost3 = length(a - b) + (l1.b + l1.a) * 0.003;\n" +
         "  }\n" +
@@ -244,12 +259,14 @@ object WatermarkInpaintDrawerFactory {
         "}\n" +
         "\n" +
         "void evalBandSlope(highp float x, highp float ty, highp float yTop, highp float yBot,\n" +
-        "                   highp float s, inout vec3 bestCol, inout highp float bestCost,\n" +
+        "                   highp float s, highp float ts, inout vec3 bestCol, inout highp float bestCost,\n" +
         "                   inout vec3 accCol, inout highp float accW) {\n" +
-        "  highp float xt = x - s * ty;\n" +
-        "  highp float xb = x + s * (1.0 - ty);\n" +
-        "  vec3 ct = 0.6 * samplePx(xt, yTop).rgb + 0.4 * samplePx(xt, yTop - 2.0).rgb;\n" +
-        "  vec3 cb = 0.6 * samplePx(xb, yBot).rgb + 0.4 * samplePx(xb, yBot + 2.0).rgb;\n" +
+        "  highp float ss = s * ts;\n" +
+        "  highp float xt = x - ss * ty;\n" +
+        "  highp float xb = x + ss * (1.0 - ty);\n" +
+        "  highp float dy = 2.0 * ts;\n" +
+        "  vec3 ct = 0.6 * samplePx(xt, yTop).rgb + 0.4 * samplePx(xt, yTop - dy).rgb;\n" +
+        "  vec3 cb = 0.6 * samplePx(xb, yBot).rgb + 0.4 * samplePx(xb, yBot + dy).rgb;\n" +
         "  highp float cost = length(ct - cb) + abs(s) * 0.0008;\n" +
         "  vec3 ci = mix(ct, cb, ty);\n" +
         "  if (cost < bestCost) {\n" +
@@ -263,32 +280,34 @@ object WatermarkInpaintDrawerFactory {
         "\n" +
         "vec3 inpaintTextBandAdaptive(vec3 base, highp float x, highp float y,\n" +
         "                             highp float x0, highp float x1, highp float y0, highp float y1,\n" +
-        "                             highp float yTop, highp float yBot) {\n" +
+        "                             highp float yTop, highp float yBot, highp float ts) {\n" +
         "  highp float ty = clamp((y - yTop) / max(yBot - yTop, 1.0), 0.0, 1.0);\n" +
         "  vec3 bestCol = base;\n" +
         "  highp float bestCost = 999.0;\n" +
         "  vec3 accCol = vec3(0.0);\n" +
         "  highp float accW = 0.0;\n" +
-        "  evalBandSlope(x, ty, yTop, yBot, -22.0, bestCol, bestCost, accCol, accW);\n" +
-        "  evalBandSlope(x, ty, yTop, yBot, -15.0, bestCol, bestCost, accCol, accW);\n" +
-        "  evalBandSlope(x, ty, yTop, yBot,  -9.0, bestCol, bestCost, accCol, accW);\n" +
-        "  evalBandSlope(x, ty, yTop, yBot,  -4.0, bestCol, bestCost, accCol, accW);\n" +
-        "  evalBandSlope(x, ty, yTop, yBot,   0.0, bestCol, bestCost, accCol, accW);\n" +
-        "  evalBandSlope(x, ty, yTop, yBot,   4.0, bestCol, bestCost, accCol, accW);\n" +
-        "  evalBandSlope(x, ty, yTop, yBot,   9.0, bestCol, bestCost, accCol, accW);\n" +
-        "  evalBandSlope(x, ty, yTop, yBot,  15.0, bestCol, bestCost, accCol, accW);\n" +
-        "  evalBandSlope(x, ty, yTop, yBot,  22.0, bestCol, bestCost, accCol, accW);\n" +
+        "  evalBandSlope(x, ty, yTop, yBot, -22.0, ts, bestCol, bestCost, accCol, accW);\n" +
+        "  evalBandSlope(x, ty, yTop, yBot, -15.0, ts, bestCol, bestCost, accCol, accW);\n" +
+        "  evalBandSlope(x, ty, yTop, yBot,  -9.0, ts, bestCol, bestCost, accCol, accW);\n" +
+        "  evalBandSlope(x, ty, yTop, yBot,  -4.0, ts, bestCol, bestCost, accCol, accW);\n" +
+        "  evalBandSlope(x, ty, yTop, yBot,   0.0, ts, bestCol, bestCost, accCol, accW);\n" +
+        "  evalBandSlope(x, ty, yTop, yBot,   4.0, ts, bestCol, bestCost, accCol, accW);\n" +
+        "  evalBandSlope(x, ty, yTop, yBot,   9.0, ts, bestCol, bestCost, accCol, accW);\n" +
+        "  evalBandSlope(x, ty, yTop, yBot,  15.0, ts, bestCol, bestCost, accCol, accW);\n" +
+        "  evalBandSlope(x, ty, yTop, yBot,  22.0, ts, bestCol, bestCost, accCol, accW);\n" +
         "  vec3 bg = (accW > 0.0001) ? (accCol / accW) : bestCol;\n" +
+        "  highp float r2 = 2.0 * ts;\n" +
+        "  highp float rd = 1.5 * ts;\n" +
         "  highp float d0 = length(base - bg);\n" +
-        "  highp float d1 = length(samplePx(x - 2.0, y).rgb - bg);\n" +
-        "  highp float d2 = length(samplePx(x + 2.0, y).rgb - bg);\n" +
-        "  highp float d3 = length(samplePx(x, y - 2.0).rgb - bg);\n" +
-        "  highp float d4 = length(samplePx(x, y + 2.0).rgb - bg);\n" +
-        "  highp float d5 = length(samplePx(x - 1.5, y - 1.5).rgb - bg);\n" +
-        "  highp float d6 = length(samplePx(x + 1.5, y + 1.5).rgb - bg);\n" +
+        "  highp float d1 = length(samplePx(x - r2, y).rgb - bg);\n" +
+        "  highp float d2 = length(samplePx(x + r2, y).rgb - bg);\n" +
+        "  highp float d3 = length(samplePx(x, y - r2).rgb - bg);\n" +
+        "  highp float d4 = length(samplePx(x, y + r2).rgb - bg);\n" +
+        "  highp float d5 = length(samplePx(x - rd, y - rd).rgb - bg);\n" +
+        "  highp float d6 = length(samplePx(x + rd, y + rd).rgb - bg);\n" +
         "  highp float maxD = max(max(max(d0, d1), max(d2, d3)), max(d4, max(d5, d6)));\n" +
-        "  highp float edgeX = clamp(min(x - x0, x1 - x) / 3.0, 0.0, 1.0);\n" +
-        "  highp float edgeY = clamp(min(y - y0, y1 - y) / 2.5, 0.0, 1.0);\n" +
+        "  highp float edgeX = clamp(min(x - x0, x1 - x) / (3.0 * ts), 0.0, 1.0);\n" +
+        "  highp float edgeY = clamp(min(y - y0, y1 - y) / (2.5 * ts), 0.0, 1.0);\n" +
         "  highp float strokeMask = smoothstep(0.05, 0.13, maxD) * min(edgeX, edgeY);\n" +
         "  return mix(base, bg, strokeMask);\n" +
         "}\n" +
@@ -298,15 +317,30 @@ object WatermarkInpaintDrawerFactory {
         "  vec3 col = base.rgb;\n" +
         "  highp float x = v_px.x;\n" +
         "  highp float y = v_px.y;\n" +
+        "  highp float fw = u_frame_size.x;\n" +
+        "  highp float fh = u_frame_size.y;\n" +
+        "  // Ring scales the top-left logo linearly with fh/720 at a fixed (24,23) px margin,\n" +
+        "  // and scales the corner text bands by ~1.333x between 720p and 1080p at ~22 px margins.\n" +
+        "  highp float sc = fh / 720.0;\n" +
+        "  highp float ts = 1.0 + (sc - 1.0) * 0.6667;\n" +
         "\n" +
-        "  if (x >= 14.0 && x < 142.0 && y >= 14.0 && y < 102.0) {\n" +
-        "    col = inpaintRingLut(col, x, y, x - 14.0, y - 14.0);\n" +
-        "  } else if (x >= 952.0 && x <= 1200.0 && y >= 15.0 && y <= 41.0) {\n" +
-        "    col = inpaintTextBandAdaptive(col, x, y, 952.0, 1200.0, 15.0, 41.0, 13.0, 42.0);\n" +
-        "  } else if (x >= 952.0 && x <= 1279.0 && y >= 41.0 && y <= 74.0) {\n" +
-        "    col = inpaintTextBandAdaptive(col, x, y, 952.0, 1279.0, 41.0, 74.0, 40.0, 76.0);\n" +
-        "  } else if (x >= 1014.0 && x <= 1266.0 && y >= 679.0 && y <= 705.0) {\n" +
-        "    col = inpaintTextBandAdaptive(col, x, y, 1014.0, 1266.0, 679.0, 705.0, 677.0, 706.0);\n" +
+        "  highp float trX0 = fw - 22.0 - 314.0 * ts;\n" +
+        "  highp float tr1X1 = fw - 22.0 - 58.0 * ts;\n" +
+        "  highp float tr1Y1 = 15.0 + 26.0 * ts;\n" +
+        "  highp float tr2Y1 = 15.0 + 59.0 * ts;\n" +
+        "  highp float brX0 = fw - 22.0 - 248.0 * ts;\n" +
+        "  highp float brX1 = fw - 12.0;\n" +
+        "  highp float brY1 = fh - 15.0;\n" +
+        "  highp float brY0 = brY1 - 26.0 * ts;\n" +
+        "\n" +
+        "  if (x >= 14.0 && x < 24.0 + 118.0 * sc && y >= 14.0 && y < 23.0 + 79.0 * sc) {\n" +
+        "    col = inpaintRingLut(col, x, y, (x - 24.0) / sc + 10.0, (y - 23.0) / sc + 9.0, sc);\n" +
+        "  } else if (x >= trX0 && x <= tr1X1 && y >= 15.0 && y <= tr1Y1) {\n" +
+        "    col = inpaintTextBandAdaptive(col, x, y, trX0, tr1X1, 15.0, tr1Y1, 13.0, tr1Y1 + 2.0, ts);\n" +
+        "  } else if (x >= trX0 && x <= fw - 1.0 && y > tr1Y1 && y <= tr2Y1) {\n" +
+        "    col = inpaintTextBandAdaptive(col, x, y, trX0, fw - 1.0, tr1Y1, tr2Y1, tr1Y1 - 1.0, tr2Y1 + 2.0, ts);\n" +
+        "  } else if (x >= brX0 && x <= brX1 && y >= brY0 && y <= brY1) {\n" +
+        "    col = inpaintTextBandAdaptive(col, x, y, brX0, brX1, brY0, brY1, brY0 - 2.0, brY1 + 2.0, ts);\n" +
         "  }\n" +
         "\n" +
         "  gl_FragColor = vec4(col, base.a);\n" +
