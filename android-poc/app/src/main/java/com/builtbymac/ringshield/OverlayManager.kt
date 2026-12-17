@@ -279,7 +279,10 @@ class OverlayManager(private val context: Context) {
         )
 
         // 3. Compact translucent Liquid Glass "Connecting…" pill
-        val connectingView = buildConnectingIndicator(if (startFullscreen) exp.scaleX else pip.scaleX)
+        //    In Corner PiP, scale down to ~0.67x of fullscreen size (matching the original 1920-base
+        //    petite proportions) instead of rendering at full 14 dp theater size inside the small card.
+        val connectingScale = if (startFullscreen) exp.scaleX else pip.scaleX * 1.5f
+        val connectingView = buildConnectingIndicator(connectingScale)
         connectingContainer = connectingView
         card.addView(connectingView)
 
