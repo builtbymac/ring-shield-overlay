@@ -18,12 +18,21 @@ object SnapshotStore {
     private const val TAG = "SnapshotStore"
     private const val SNAPSHOT_FILENAME = "last_doorbell_snapshot.jpg"
 
+    @Volatile
+    private var cachedFrosted: Bitmap? = null
+
     private fun snapshotFile(context: Context): File =
         File(context.filesDir, SNAPSHOT_FILENAME)
 
     fun hasSnapshot(context: Context): Boolean = snapshotFile(context).exists()
 
-    /** Saves a live TextureView snapshot (typically 640x360) off the UI thread. */
+    /** Preloads the frosted preview bitmap off the main thread so opening the overlay does zero I/O. */
+    suspend fun preloadFrostedPreview(context: Context) = withContext(Dispatchers.IO) {
+        if (cachedFrosted?.isRecycled == false) return@withContext
+        loadFrostedPreviewFromDisk(context)
+    }
+
+    /** Saves a live TextureView snapshot (typically 640x360) off the UI thread and updates the RAM cache. */
     suspend fun saveBitmap(context: Context, bitmap: Bitmap) = withContext(Dispatchers.IO) {
         runCatching {
             val tmp = File(context.filesDir, "$SNAPSHOT_FILENAME.tmp")
@@ -35,13 +44,14 @@ object SnapshotStore {
                 tmp.copyTo(dest, overwrite = true)
                 tmp.delete()
             }
+            cachedFrosted = createFrostedGlassBitmap(bitmap)
             Log.d(TAG, "Saved last doorbell snapshot (${bitmap.width}x${bitmap.height}, ${dest.length()} B)")
         }.onFailure {
             Log.w(TAG, "Failed to save snapshot: ${it.message}")
         }
     }
 
-    /** Saves raw JPEG/PNG bytes (e.g. from a Ring activity thumbnail URL). */
+    /** Saves raw JPEG/PNG bytes (e.g. from a Ring activity thumbnail URL) and refreshes the RAM cache. */
     suspend fun saveBytes(context: Context, bytes: ByteArray): Bitmap? = withContext(Dispatchers.IO) {
         runCatching {
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
@@ -49,6 +59,7 @@ object SnapshotStore {
             dest.writeBytes(bytes)
             createFrostedGlassBitmap(decoded).also {
                 if (it !== decoded) decoded.recycle()
+                cachedFrosted = it
             }
         }.onFailure {
             Log.w(TAG, "Failed to decode/save thumbnail bytes: ${it.message}")
@@ -56,10 +67,15 @@ object SnapshotStore {
     }
 
     /**
-     * Loads the last saved doorbell snapshot and applies a multi-pass separable box blur
-     * (approximating a silky Apple UIVisualEffectView Gaussian frosted glass blur) in ~2-3 ms.
+     * Returns the frosted preview bitmap from RAM if already cached (0 ms on main thread),
+     * otherwise decodes and blurs from disk and caches it for subsequent opens.
      */
     fun loadFrostedPreview(context: Context): Bitmap? {
+        cachedFrosted?.takeIf { !it.isRecycled }?.let { return it }
+        return loadFrostedPreviewFromDisk(context)
+    }
+
+    private fun loadFrostedPreviewFromDisk(context: Context): Bitmap? {
         val file = snapshotFile(context)
         if (!file.exists()) return null
         return runCatching {
@@ -69,6 +85,7 @@ object SnapshotStore {
             val raw = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
             createFrostedGlassBitmap(raw).also {
                 if (it !== raw) raw.recycle()
+                cachedFrosted = it
             }
         }.onFailure {
             Log.w(TAG, "Failed to load frosted preview: ${it.message}")

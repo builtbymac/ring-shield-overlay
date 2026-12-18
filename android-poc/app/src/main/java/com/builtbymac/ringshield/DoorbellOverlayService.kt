@@ -99,6 +99,7 @@ class DoorbellOverlayService : Service() {
 
         registerNetworkWatcher()
         relay.connect()
+        scope.launch { SnapshotStore.preloadFrostedPreview(applicationContext) }
         scope.launch { prewarmPipeline() }
         Log.i(TAG, "Service started (mode=${cfg.mode}, relay=${cfg.relayUrl}, swDec=${cfg.softwareDecoder})")
     }
@@ -222,8 +223,7 @@ class DoorbellOverlayService : Service() {
                 event.thumbnailUrl?.let { thumbUrl ->
                     scope.launch {
                         val bytes = relay.downloadThumbnailBytes(thumbUrl) ?: return@launch
-                        val frosted = SnapshotStore.saveBytes(applicationContext, bytes)
-                        frosted?.recycle()
+                        SnapshotStore.saveBytes(applicationContext, bytes)
                     }
                 }
                 if (cfg.mode == TriggerMode.MOTION_PREWARM && activeOffer == null) {

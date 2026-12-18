@@ -219,7 +219,7 @@ class TextureViewRenderer(context: Context) : TextureView(context),
     }
 
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
-        if (hasReceivedWebRtcFrame) {
+        if (hasReceivedWebRtcFrame && eglRenderer.hasPresentedVideoFrame) {
             val nowNs = SystemClock.elapsedRealtimeNanos()
             if (lastSwapWallNs != 0L && swapDtCount < swapDtsMs.size) {
                 swapDtsMs[swapDtCount++] = (nowNs - lastSwapWallNs) / 1_000_000f

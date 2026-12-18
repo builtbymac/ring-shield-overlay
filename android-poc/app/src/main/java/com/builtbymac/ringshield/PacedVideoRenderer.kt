@@ -54,6 +54,15 @@ class PacedVideoRenderer(private val name: String) {
     private var targetBufferMs: Int = 350
     private var hasWindowSurface = false
     private var hasPresentedFirstFrame = false
+    @Volatile var hasPresentedVideoFrame: Boolean = false
+        private set
+
+    // Startup pre-roll gate (GL thread): quietly buffer behind the frosted "Connecting…" pill
+    // until we have a steady cushion (or STARTUP_MAX_HOLD_MS elapses), hiding cold camera wake-up
+    // stutter and preventing Frame #1 from revealing at bufMs=0.
+    private var firstIngestWallNs = 0L
+    private var steadyStartupFrames = 0
+    private var startupTimeoutScheduled = false
 
     @Volatile private var layoutAspectRatio: Float = 0f
     @Volatile private var released = false
@@ -101,6 +110,7 @@ class PacedVideoRenderer(private val name: String) {
 
     private val ingestRunnable = Runnable { ingestPendingFrame() }
     private val presentRunnable = Runnable { onPresentTick() }
+    private val startupTimeoutRunnable = Runnable { onStartupHoldTimeout() }
 
     fun init(
         eglContext: EglBase.Context,
@@ -117,7 +127,9 @@ class PacedVideoRenderer(private val name: String) {
         glThread = thread
         glHandler = handler
 
-        val ready = CountDownLatch(1)
+        // Initialize EGL asynchronously on the single-threaded GL queue so showOverlay() never
+        // blocks the Android UI main thread during cold card entrance. Strict FIFO ordering on
+        // glHandler guarantees eglBase is ready before createEglSurface / ingest / release run.
         handler.post {
             runCatching {
                 val egl = EglBase.create(eglContext, EglBase.CONFIG_PLAIN)
@@ -129,9 +141,7 @@ class PacedVideoRenderer(private val name: String) {
             }.onFailure {
                 Log.e(TAG, "Failed to init EglBase: ${it.message}", it)
             }
-            ready.countDown()
         }
-        ready.await(2, TimeUnit.SECONDS)
         Log.i(TAG, "$name initialized (targetBufferMs=${this.targetBufferMs}, ringSlots=$RING_SLOTS)")
     }
 
@@ -160,10 +170,13 @@ class PacedVideoRenderer(private val name: String) {
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                 egl.swapBuffers()
                 if (queuedCount > 0 && !presentScheduled) {
+                    val nowNs = SystemClock.elapsedRealtimeNanos()
                     if (!hasPresentedFirstFrame) {
-                        presentHead(SystemClock.elapsedRealtimeNanos())
+                        if (isStartupReady(nowNs)) {
+                            revealFirstFrame(nowNs, timedOut = false)
+                        }
                     } else {
-                        scheduleNextPresent(SystemClock.elapsedRealtimeNanos(), immediate = true)
+                        scheduleNextPresent(nowNs, immediate = true)
                     }
                 }
             }.onFailure {
@@ -250,7 +263,9 @@ class PacedVideoRenderer(private val name: String) {
             handler.post {
                 handler.removeCallbacks(ingestRunnable)
                 handler.removeCallbacks(presentRunnable)
+                handler.removeCallbacks(startupTimeoutRunnable)
                 presentScheduled = false
+                startupTimeoutScheduled = false
                 hasWindowSurface = false
                 runCatching { releaseRingTargets() }
                 runCatching { blit?.release() }
@@ -301,6 +316,7 @@ class PacedVideoRenderer(private val name: String) {
                 buildDrawMatrix(fw, fh)
                 activeFrameDrawer.drawFrame(frame, activeDrawer, drawMatrix, 0, 0, sw, sh)
                 GLES20.glUseProgram(0)
+                hasPresentedVideoFrame = true
                 egl.swapBuffers()
                 hasPresentedFirstFrame = true
                 return
@@ -330,6 +346,7 @@ class PacedVideoRenderer(private val name: String) {
                 buildDrawMatrix(fw, fh)
                 activeFrameDrawer.drawFrame(frame, activeDrawer, drawMatrix, 0, 0, egl.surfaceWidth(), egl.surfaceHeight())
                 GLES20.glUseProgram(0)
+                hasPresentedVideoFrame = true
                 egl.swapBuffers()
                 hasPresentedFirstFrame = true
                 return
@@ -355,6 +372,21 @@ class PacedVideoRenderer(private val name: String) {
             queuedCount++
             queuedPtsNs += ptsDtNs
 
+            if (!hasPresentedFirstFrame) {
+                if (firstIngestWallNs == 0L) {
+                    firstIngestWallNs = nowNs
+                    if (!startupTimeoutScheduled) {
+                        startupTimeoutScheduled = true
+                        glHandler?.postDelayed(startupTimeoutRunnable, STARTUP_MAX_HOLD_MS)
+                    }
+                }
+                if (ptsDtNs <= STARTUP_STEADY_MAX_DT_NS) {
+                    steadyStartupFrames++
+                } else {
+                    steadyStartupFrames = 0
+                }
+            }
+
             // Burst overflow guard: during Ring's opening 2 s burst, discard oldest buffered frames
             // above `targetBufferMs + BURST_HEADROOM_MS` so latency stays crisp while preserving the
             // freshest `targetBufferMs` cushion.
@@ -365,8 +397,9 @@ class PacedVideoRenderer(private val name: String) {
 
             if (hasWindowSurface && egl.hasSurface()) {
                 if (!hasPresentedFirstFrame) {
-                    // Show frame #1 immediately: zero added time-to-first-frame!
-                    presentHead(nowNs)
+                    if (isStartupReady(nowNs)) {
+                        revealFirstFrame(nowNs, timedOut = false)
+                    }
                 } else if (!presentScheduled) {
                     // Schedule relative to lastPresentWallNs (NOT immediate!) so the rate controller
                     // stretches intervals gently and builds the target buffer cushion instead of
@@ -420,6 +453,40 @@ class PacedVideoRenderer(private val name: String) {
         }
     }
 
+    private fun isStartupReady(nowNs: Long): Boolean {
+        val prefillMs = (targetBufferMs - 80).coerceIn(0, STARTUP_PREFILL_MS)
+        if (prefillMs <= 0) return true
+        val prefillNs = prefillMs.toLong() * 1_000_000L
+        if (queuedPtsNs >= prefillNs &&
+            queuedCount >= STARTUP_MIN_FRAMES &&
+            steadyStartupFrames >= STARTUP_MIN_STEADY_FRAMES
+        ) {
+            return true
+        }
+        return firstIngestWallNs != 0L && (nowNs - firstIngestWallNs) >= STARTUP_MAX_HOLD_MS * 1_000_000L
+    }
+
+    private fun onStartupHoldTimeout() {
+        startupTimeoutScheduled = false
+        if (released || hasPresentedFirstFrame || !hasWindowSurface || queuedCount <= 0) return
+        revealFirstFrame(SystemClock.elapsedRealtimeNanos(), timedOut = true)
+    }
+
+    private fun revealFirstFrame(nowNs: Long, timedOut: Boolean) {
+        glHandler?.removeCallbacks(startupTimeoutRunnable)
+        startupTimeoutScheduled = false
+        val holdMs = if (firstIngestWallNs != 0L) (nowNs - firstIngestWallNs) / 1_000_000L else 0L
+        val msg = "Startup pre-roll ready in ${holdMs}ms (bufMs=%.0f q=%d steady=%d timeout=%b)".format(
+            queuedPtsNs / 1_000_000f,
+            queuedCount,
+            steadyStartupFrames,
+            timedOut,
+        )
+        Log.i(TAG, msg)
+        SessionDiagLog.log(TAG, msg)
+        presentHead(nowNs)
+    }
+
     private fun onPresentTick() {
         presentScheduled = false
         if (released || !hasWindowSurface) return
@@ -445,6 +512,7 @@ class PacedVideoRenderer(private val name: String) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         activeBlit.drawRgb(ringTex[slot], identity, ringW, ringH, 0, 0, sw, sh)
         GLES20.glUseProgram(0)
+        hasPresentedVideoFrame = true
         egl.swapBuffers()
 
         val bufMs = queuedPtsNs / 1_000_000f
@@ -641,12 +709,21 @@ class PacedVideoRenderer(private val name: String) {
         const val TAG = "PacedVideoRenderer"
         const val RING_SLOTS = 18
         const val BURST_HEADROOM_MS = 220
-        const val MIN_PTS_DT_NS = 10_000_000L
+        // Hold first video swap briefly behind the frosted "Connecting…" pill so Frame #1 reveals
+        // with a pre-filled GPU cushion (adds ~60-90 ms on real ring bursts; hides cold wake-up chop).
+        const val STARTUP_PREFILL_MS = 260
+        const val STARTUP_MIN_FRAMES = 5
+        const val STARTUP_MIN_STEADY_FRAMES = 3
+        const val STARTUP_STEADY_MAX_DT_NS = 65_000_000L
+        const val STARTUP_MAX_HOLD_MS = 900L
+        // Ring cameras stream at 15-25 fps (never 50 fps); floor at 33 ms (~30 fps) so WHEP burst
+        // batches with compressed 19 ms RTP timestamps don't play at 2x speed and drain the ring.
+        const val MIN_PTS_DT_NS = 33_000_000L
         // Cap single-frame PTS jumps so dropped/skipped frames on the camera or in WebRTC don't
-        // artificially freeze the TV for 350+ ms when fresh frames are already waiting in the ring.
-        const val MAX_PTS_DT_NS = 130_000_000L
-        const val MIN_STEP_NS = 12_000_000L
-        const val MAX_STEP_NS = 160_000_000L
+        // artificially freeze the TV for 130+ ms when fresh frames are already waiting in the ring.
+        const val MAX_PTS_DT_NS = 90_000_000L
+        const val MIN_STEP_NS = 30_000_000L
+        const val MAX_STEP_NS = 105_000_000L
         const val OUT_GAP_LOG_MS = 100f
     }
 }

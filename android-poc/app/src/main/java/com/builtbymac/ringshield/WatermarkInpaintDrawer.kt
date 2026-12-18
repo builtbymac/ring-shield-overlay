@@ -325,9 +325,8 @@ object WatermarkInpaintDrawerFactory {
         "  highp float ts = 1.0 + (sc - 1.0) * 0.6667;\n" +
         "\n" +
         "  highp float trX0 = fw - 22.0 - 314.0 * ts;\n" +
-        "  highp float tr1X1 = fw - 22.0 - 58.0 * ts;\n" +
-        "  highp float tr1Y1 = 15.0 + 26.0 * ts;\n" +
-        "  highp float tr2Y1 = 15.0 + 59.0 * ts;\n" +
+        "  highp float trY0 = 12.0;\n" +
+        "  highp float trY1 = 15.0 + 59.0 * sc;\n" +
         "  highp float brX0 = fw - 22.0 - 248.0 * ts;\n" +
         "  highp float brX1 = fw - 12.0;\n" +
         "  highp float brY1 = fh - 15.0;\n" +
@@ -335,10 +334,10 @@ object WatermarkInpaintDrawerFactory {
         "\n" +
         "  if (x >= 14.0 && x < 24.0 + 118.0 * sc && y >= 14.0 && y < 23.0 + 79.0 * sc) {\n" +
         "    col = inpaintRingLut(col, x, y, (x - 24.0) / sc + 10.0, (y - 23.0) / sc + 9.0, sc);\n" +
-        "  } else if (x >= trX0 && x <= tr1X1 && y >= 15.0 && y <= tr1Y1) {\n" +
-        "    col = inpaintTextBandAdaptive(col, x, y, trX0, tr1X1, 15.0, tr1Y1, 13.0, tr1Y1 + 2.0, ts);\n" +
-        "  } else if (x >= trX0 && x <= fw - 1.0 && y > tr1Y1 && y <= tr2Y1) {\n" +
-        "    col = inpaintTextBandAdaptive(col, x, y, trX0, fw - 1.0, tr1Y1, tr2Y1, tr1Y1 - 1.0, tr2Y1 + 2.0, ts);\n" +
+        "  } else if (x >= trX0 && x <= fw - 1.0 && y >= trY0 && y <= trY1) {\n" +
+        "    // Single unified top-right band spanning both text lines so the sample anchors (yTop/yBot)\n" +
+        "    // always sit in clean sky above line 1 and below line 2 with zero inter-line seam.\n" +
+        "    col = inpaintTextBandAdaptive(col, x, y, trX0, fw - 1.0, trY0, trY1, trY0 - 2.0, trY1 + 3.0, ts);\n" +
         "  } else if (x >= brX0 && x <= brX1 && y >= brY0 && y <= brY1) {\n" +
         "    col = inpaintTextBandAdaptive(col, x, y, brX0, brX1, brY0, brY1, brY0 - 2.0, brY1 + 2.0, ts);\n" +
         "  }\n" +

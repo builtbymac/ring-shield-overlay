@@ -835,6 +835,7 @@ class OverlayManager(private val context: Context) {
         fullscreen: Boolean,
     ) {
         val cfg = currentCfg ?: return
+        val host = hostWindow
         if (fullscreen) {
             val exp = computeExpandedTransform()
             val startScale = exp.scaleX * 0.94f
@@ -850,35 +851,39 @@ class OverlayManager(private val context: Context) {
             card.scaleY = startScale
             card.alpha = 0f
 
-            scrimView?.apply {
-                alpha = 0f
-                animate().alpha(1f).setDuration(320L).setInterpolator(enterEase).start()
-            }
+            scrimView?.alpha = 0f
             fsDock?.apply {
                 alpha = 0f
                 scaleX = 0.94f
                 scaleY = 0.94f
                 translationY = -fsDockSlidePx
                 visibility = View.VISIBLE
-                animate()
+            }
+
+            // Defer animation start until after WindowManager surface attach & first layout pass so
+            // frame-0 surface allocation never eats the first half of the 360 ms ease-out curve.
+            card.postOnAnimation {
+                if (hostWindow !== host || isHiding) return@postOnAnimation
+                scrimView?.animate()?.alpha(1f)?.setDuration(320L)?.setInterpolator(enterEase)?.start()
+                fsDock?.animate()
+                    ?.alpha(1f)
+                    ?.scaleX(1f)
+                    ?.scaleY(1f)
+                    ?.translationY(0f)
+                    ?.setStartDelay(120L)
+                    ?.setDuration(240L)
+                    ?.setInterpolator(enterEase)
+                    ?.start()
+                card.animate()
                     .alpha(1f)
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .translationY(0f)
-                    .setStartDelay(120L)
-                    .setDuration(240L)
+                    .translationX(exp.x - hostOffsetX)
+                    .translationY(exp.y - hostOffsetY)
+                    .scaleX(exp.scaleX)
+                    .scaleY(exp.scaleY)
+                    .setDuration(360L)
                     .setInterpolator(enterEase)
                     .start()
             }
-            card.animate()
-                .alpha(1f)
-                .translationX(exp.x - hostOffsetX)
-                .translationY(exp.y - hostOffsetY)
-                .scaleX(exp.scaleX)
-                .scaleY(exp.scaleY)
-                .setDuration(360L)
-                .setInterpolator(enterEase)
-                .start()
             return
         }
 
@@ -896,15 +901,18 @@ class OverlayManager(private val context: Context) {
         card.scaleY = startScaleY
         card.alpha = 0f
 
-        card.animate()
-            .alpha(1f)
-            .translationX(pip.x - hostOffsetX)
-            .translationY(pip.y - hostOffsetY)
-            .scaleX(pip.scaleX)
-            .scaleY(pip.scaleY)
-            .setDuration(320L)
-            .setInterpolator(enterEase)
-            .start()
+        card.postOnAnimation {
+            if (hostWindow !== host || isHiding) return@postOnAnimation
+            card.animate()
+                .alpha(1f)
+                .translationX(pip.x - hostOffsetX)
+                .translationY(pip.y - hostOffsetY)
+                .scaleX(pip.scaleX)
+                .scaleY(pip.scaleY)
+                .setDuration(320L)
+                .setInterpolator(enterEase)
+                .start()
+        }
     }
 
     private fun revealVideoOnFirstFrame(videoView: TextureViewRenderer) {
