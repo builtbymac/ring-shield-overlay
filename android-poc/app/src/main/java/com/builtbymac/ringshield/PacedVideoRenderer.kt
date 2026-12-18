@@ -571,7 +571,7 @@ class PacedVideoRenderer(private val name: String) {
         //    (+1..8 ms per frame) to smoothly rebuild the cushion with zero visible judder.
         //  - Above target: speed up by 2-8% to gently shed excess latency.
         //  - Inside [-20 ms, +50 ms] deadband: exact 1.000x PTS pacing.
-        val rate = when {
+        val rawRate = when {
             errMs < -20f -> {
                 val slow = ((-errMs - 20f) / 350f).coerceIn(0.02f, 0.14f)
                 1f - slow
@@ -582,7 +582,11 @@ class PacedVideoRenderer(private val name: String) {
             }
             else -> 1f
         }
-        val stepNs = (nextPtsDtNs / rate).toLong().coerceIn(MIN_STEP_NS, MAX_STEP_NS)
+        // Never stretch an already-long camera-dropped gap (> 60 ms) while rebuilding cushion;
+        // slow down only normal-interval frames so 2-frame drops stay <= 78 ms instead of 105 ms.
+        val rate = if (nextPtsDtNs > 60_000_000L && rawRate < 1f) 1f else rawRate
+        val maxStepNs = if (queuedCount >= 3) MAX_STEP_BUFFERED_NS else MAX_STEP_NS
+        val stepNs = (nextPtsDtNs / rate).toLong().coerceIn(MIN_STEP_NS, maxStepNs)
         nextDueWallNs = baseWallNs + stepNs
         val nowNs = SystemClock.elapsedRealtimeNanos()
         val remainNs = nextDueWallNs - nowNs
@@ -720,10 +724,11 @@ class PacedVideoRenderer(private val name: String) {
         // batches with compressed 19 ms RTP timestamps don't play at 2x speed and drain the ring.
         const val MIN_PTS_DT_NS = 33_000_000L
         // Cap single-frame PTS jumps so dropped/skipped frames on the camera or in WebRTC don't
-        // artificially freeze the TV for 130+ ms when fresh frames are already waiting in the ring.
-        const val MAX_PTS_DT_NS = 90_000_000L
+        // artificially freeze the TV when fresh frames are already waiting in the ring.
+        const val MAX_PTS_DT_NS = 78_000_000L
         const val MIN_STEP_NS = 30_000_000L
-        const val MAX_STEP_NS = 105_000_000L
+        const val MAX_STEP_BUFFERED_NS = 78_000_000L
+        const val MAX_STEP_NS = 95_000_000L
         const val OUT_GAP_LOG_MS = 100f
     }
 }

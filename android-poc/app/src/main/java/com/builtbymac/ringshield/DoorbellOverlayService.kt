@@ -12,6 +12,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -214,9 +215,19 @@ class DoorbellOverlayService : Service() {
         super.onDestroy()
     }
 
+    private fun isDisplayInteractive(): Boolean = runCatching {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        pm.isInteractive
+    }.getOrDefault(true)
+
     private suspend fun handleRelayEvent(event: RelayRingEvent) {
         val type = event.eventType.lowercase()
         Log.i(TAG, "Received event type=$type device=${event.deviceId} synthetic=${event.synthetic}")
+
+        if (!isDisplayInteractive()) {
+            Log.i(TAG, "Ignoring relay event type=$type while Shield display is asleep/standby")
+            return
+        }
 
         when {
             type.contains("motion") || type.contains("person") -> {
@@ -700,16 +711,11 @@ class DoorbellOverlayService : Service() {
         activeSessionStartedMonoMs = 0L
         activeSessionShownMonoMs = 0L
 
-        val wasAudioEnabled = isDoorbellAudioEnabled
         isDoorbellAudioEnabled = false
         val aTrack = activeAudioTrack
         activeAudioTrack = null
         webrtc.setDoorbellAudioEnabled(aTrack, false)
-        if (wasAudioEnabled) {
-            backgroundMediaCtrl.onDoorbellAudioDisabled()
-        } else {
-            backgroundMediaCtrl.onDoorbellAudioDisabled()
-        }
+        backgroundMediaCtrl.onDoorbellAudioDisabled()
 
         val track = activeVideoTrack
         val rend = activeRenderer
