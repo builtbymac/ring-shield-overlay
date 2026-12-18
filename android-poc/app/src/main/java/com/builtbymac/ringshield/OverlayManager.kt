@@ -476,8 +476,18 @@ class OverlayManager(private val context: Context) {
             val img = connectingPreviewImage ?: return@post
             if (!isShowing || isHiding || hasFirstFrame) return@post
             img.setImageBitmap(frostedBitmap)
-            img.alpha = 0f
-            img.animate().alpha(1f).setDuration(220L).setInterpolator(enterEase).start()
+            img.alpha = 0.75f
+            img.animate().alpha(1f).setDuration(180L).setInterpolator(enterEase).start()
+        }
+    }
+
+    /** Extends the auto-dismiss window (e.g. if a visitor rings the bell twice while already live). */
+    fun extendAutoDismiss() {
+        mainHandler.post {
+            val cfg = currentCfg ?: return@post
+            if (!isShowing || isHiding || isKeepAlive) return@post
+            scheduleAutoDismiss(cfg.overlayDurationSec * 1000L)
+            Log.i(TAG, "Extended PiP auto-dismiss timer by ${cfg.overlayDurationSec}s")
         }
     }
 

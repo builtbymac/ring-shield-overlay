@@ -237,12 +237,20 @@ class DoorbellOverlayService : Service() {
                         SnapshotStore.saveBytes(applicationContext, bytes)
                     }
                 }
-                if (cfg.mode == TriggerMode.MOTION_PREWARM && activeOffer == null) {
+                val hasFreshPrewarm = prewarmedOffer?.let {
+                    SystemClock.elapsedRealtime() - it.createdAtMonoMs <= cfg.prewarmTtlMs / 2
+                } == true
+                if (cfg.mode == TriggerMode.MOTION_PREWARM && activeOffer == null && !hasFreshPrewarm) {
                     prewarmPipeline()
                 }
             }
             type.contains("button") || type.contains("ding") || type.contains("press") -> {
-                startDoorbellOverlay(event)
+                if (overlayManager.isShowing && activeOffer != null) {
+                    Log.i(TAG, "Doorbell overlay already active on repeat $type — keeping live stream & extending timer")
+                    overlayManager.extendAutoDismiss()
+                } else {
+                    startDoorbellOverlay(event)
+                }
             }
             else -> Log.d(TAG, "Ignoring non-doorbell event type=$type")
         }
@@ -415,9 +423,11 @@ class DoorbellOverlayService : Service() {
                 // Track ICE connection time for telemetry
                 trial.iceConnectedMonoMs = withTimeout(10_000L) { offer.iceConnectedDeferred.await() }
 
-                if (overlayManager.isKeepAlive) {
-                    armSeamlessRollover(deviceId)
-                }
+                // Always arm background rollover & choppy/stall recovery while the overlay is open:
+                // Ring cuts off every WHEP session at ~21-22 s, whereas a 20 s un-hovered PiP timer
+                // starts at first video frame (~t=4s -> t=24s) and would otherwise freeze for the
+                // final 2-3 s or miss recovery if Ring delivers a choppy 1 fps initial session.
+                armSeamlessRollover(deviceId)
                 startStatsSampler()
 
                 // Log detailed inbound-rtp jitter/freeze/loss stats every 4 s for diagnostics
@@ -491,13 +501,13 @@ class DoorbellOverlayService : Service() {
         rolloverJob = scope.launch {
             var consecutiveFailures = 0
             var earlyRolloversInARow = 0
-            while (overlayManager.isShowing && overlayManager.isKeepAlive) {
+            while (overlayManager.isShowing) {
                 // Wait until the live session is due for replacement, or its video has stalled or is choppy.
                 var stalledForMs = 0L
                 var lowFpsFrames = -1
                 while (true) {
                     delay(ROLLOVER_POLL_MS)
-                    if (!overlayManager.isShowing || !overlayManager.isKeepAlive) return@launch
+                    if (!overlayManager.isShowing) return@launch
                     val startedAt = activeSessionStartedMonoMs
                     val current = activeRenderer
                     if (startedAt == 0L || current == null) continue
