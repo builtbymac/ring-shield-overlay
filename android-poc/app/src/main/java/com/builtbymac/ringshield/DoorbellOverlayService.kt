@@ -266,6 +266,10 @@ class DoorbellOverlayService : Service() {
         runCatching {
             val t0 = SystemClock.elapsedRealtime()
             val offer = webrtc.prepareOffer(cfg)
+            if (activeOffer != null || overlayManager.isShowing) {
+                webrtc.closeOffer(offer)
+                return
+            }
             prewarmedOffer = offer
             Log.i(TAG, "Pipeline pre-warmed in ${SystemClock.elapsedRealtime() - t0} ms (TTL=${cfg.prewarmTtlMs} ms)")
             prewarmExpiryJob = scope.launch {
@@ -331,6 +335,8 @@ class DoorbellOverlayService : Service() {
         )
 
         activeSessionJob = scope.launch {
+            var localOffer: PrewarmedOffer? = null
+            var localSessionUrl: String? = null
             try {
                 val renderer = overlayManager.showOverlay(
                     cfg = cfg,
@@ -385,11 +391,13 @@ class DoorbellOverlayService : Service() {
                 }
 
                 val offer = freshPrewarm ?: webrtc.prepareOffer(cfg)
+                localOffer = offer
                 activeOffer = offer
                 trial.iceReadyMonoMs = SystemClock.elapsedRealtime()
 
                 trial.whepSentMonoMs = SystemClock.elapsedRealtime()
                 val answer = relay.startWhep(deviceId, offer.sdpOffer)
+                localSessionUrl = answer.sessionUrl
                 trial.whepAnswerMonoMs = SystemClock.elapsedRealtime()
                 trial.ringServerRttMs = answer.ringRttMs
                 activeSessionUrl = answer.sessionUrl
@@ -470,10 +478,26 @@ class DoorbellOverlayService : Service() {
                     }
                 }
             } catch (ex: Throwable) {
+                if (ex is kotlinx.coroutines.CancellationException &&
+                    ex !is kotlinx.coroutines.TimeoutCancellationException
+                ) {
+                    // Clean up any offer or WHEP session created by this cancelled attempt without
+                    // touching a newer session that may have already replaced it.
+                    if (localOffer != null && activeOffer !== localOffer) {
+                        webrtc.closeOffer(localOffer)
+                    }
+                    val orphanUrl = localSessionUrl
+                    if (orphanUrl != null && activeSessionUrl != orphanUrl) {
+                        scope.launch { relay.stopWhep(orphanUrl) }
+                    }
+                    throw ex
+                }
                 Log.e(TAG, "Doorbell overlay session failed: ${ex.message}", ex)
                 trial.error = ex.message ?: ex.javaClass.simpleName
                 latencyLogger.record(trial)
-                stopActiveStream()
+                if (activeOffer === localOffer) {
+                    stopActiveStream()
+                }
             }
         }
     }
@@ -713,6 +737,9 @@ class DoorbellOverlayService : Service() {
     }
 
     private fun stopActiveStream() {
+        val prevSessionJob = activeSessionJob
+        activeSessionJob = null
+        prevSessionJob?.cancel()
         rolloverJob?.cancel()
         rolloverJob = null
         statsJob?.cancel()
