@@ -714,9 +714,9 @@ class PacedVideoRenderer(private val name: String) {
         const val RING_SLOTS = 18
         const val BURST_HEADROOM_MS = 220
         // Hold first video swap briefly behind the frosted "Connecting…" pill so Frame #1 reveals
-        // with a pre-filled GPU cushion (adds ~60-90 ms on real ring bursts; hides cold wake-up chop).
-        const val STARTUP_PREFILL_MS = 260
-        const val STARTUP_MIN_FRAMES = 5
+        // with a pre-filled GPU cushion (~100-150 ms on real ring bursts; still hides cold chop).
+        const val STARTUP_PREFILL_MS = 160
+        const val STARTUP_MIN_FRAMES = 4
         const val STARTUP_MIN_STEADY_FRAMES = 3
         const val STARTUP_STEADY_MAX_DT_NS = 65_000_000L
         const val STARTUP_MAX_HOLD_MS = 900L

@@ -18,14 +18,17 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicReference
 
 class DoorbellOverlayService : Service() {
 
@@ -43,6 +46,8 @@ class DoorbellOverlayService : Service() {
     private var activeSessionJob: Job? = null
     private var rolloverJob: Job? = null
     private var statsJob: Job? = null
+    private var upstreamWarmJob: Job? = null
+    @Volatile private var lastUpstreamWarmMonoMs: Long = 0L
 
     private var prewarmedOffer: PrewarmedOffer? = null
     private var activeOffer: PrewarmedOffer? = null
@@ -102,6 +107,7 @@ class DoorbellOverlayService : Service() {
         relay.connect()
         scope.launch { SnapshotStore.preloadFrostedPreview(applicationContext) }
         scope.launch { prewarmPipeline() }
+        startUpstreamWarmLoop()
         Log.i(TAG, "Service started (mode=${cfg.mode}, relay=${cfg.relayUrl}, swDec=${cfg.softwareDecoder})")
     }
 
@@ -155,30 +161,31 @@ class DoorbellOverlayService : Service() {
 
     private fun handleRemoteCommand(action: String) {
         Log.i(TAG, "Handling overlay command: $action (showing=${overlayManager.isShowing}, fullscreen=${overlayManager.isFullscreen})")
+        val activeOverlay = overlayManager.isShowing && !overlayManager.isHiding
         when (action.lowercase()) {
             "toggle_fullscreen" -> {
-                if (overlayManager.isShowing) {
+                if (activeOverlay) {
                     overlayManager.toggleFullscreen()
                 } else {
                     triggerOnDemand(startFullscreen = false)
                 }
             }
             "show" -> {
-                if (!overlayManager.isShowing) {
+                if (!activeOverlay) {
                     triggerOnDemand(startFullscreen = false)
                 } else if (overlayManager.isFullscreen) {
                     overlayManager.setFullscreen(false)
                 }
             }
             "fullscreen" -> {
-                if (overlayManager.isShowing) {
+                if (activeOverlay) {
                     overlayManager.setFullscreen(true)
                 } else {
                     triggerOnDemand(startFullscreen = true)
                 }
             }
             "dismiss" -> {
-                if (overlayManager.isShowing) {
+                if (activeOverlay) {
                     overlayManager.dismissAnimated()
                 } else {
                     stopActiveStream()
@@ -205,6 +212,8 @@ class DoorbellOverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        upstreamWarmJob?.cancel()
+        upstreamWarmJob = null
         unregisterNetworkWatcher()
         stopActiveStream()
         clearPrewarm()
@@ -220,6 +229,41 @@ class DoorbellOverlayService : Service() {
         pm.isInteractive
     }.getOrDefault(true)
 
+    /**
+     * Keeps the Pi relay's upstream TCP+TLS socket to `api.amazonvision.com` hot while the TV
+     * is awake (zero Ring camera wake / zero battery drain), cutting ~500 ms off cold WHEP RTT.
+     */
+    private fun startUpstreamWarmLoop() {
+        if (upstreamWarmJob?.isActive == true) return
+        upstreamWarmJob = scope.launch {
+            delay(3_000L)
+            while (true) {
+                val now = SystemClock.elapsedRealtime()
+                if (isRelayConnected &&
+                    isDisplayInteractive() &&
+                    !overlayManager.isShowing &&
+                    now - lastUpstreamWarmMonoMs >= UPSTREAM_WARM_INTERVAL_MS
+                ) {
+                    if (relay.warmUpstreamTls()) {
+                        lastUpstreamWarmMonoMs = SystemClock.elapsedRealtime()
+                    }
+                }
+                delay(UPSTREAM_WARM_POLL_MS)
+            }
+        }
+    }
+
+    private fun triggerUpstreamWarmIfStale(minAgeMs: Long = 20_000L) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastUpstreamWarmMonoMs < minAgeMs) return
+        lastUpstreamWarmMonoMs = now
+        scope.launch {
+            if (!relay.warmUpstreamTls()) {
+                lastUpstreamWarmMonoMs = 0L
+            }
+        }
+    }
+
     private suspend fun handleRelayEvent(event: RelayRingEvent) {
         val type = event.eventType.lowercase()
         Log.i(TAG, "Received event type=$type device=${event.deviceId} synthetic=${event.synthetic}")
@@ -231,6 +275,7 @@ class DoorbellOverlayService : Service() {
 
         when {
             type.contains("motion") || type.contains("person") -> {
+                triggerUpstreamWarmIfStale()
                 event.thumbnailUrl?.let { thumbUrl ->
                     scope.launch {
                         val bytes = relay.downloadThumbnailBytes(thumbUrl) ?: return@launch
@@ -335,9 +380,33 @@ class DoorbellOverlayService : Service() {
         )
 
         activeSessionJob = scope.launch {
-            var localOffer: PrewarmedOffer? = null
-            var localSessionUrl: String? = null
+            val localOfferRef = AtomicReference<PrewarmedOffer?>(null)
+            val localSessionUrlRef = AtomicReference<String?>(null)
             try {
+                // Start offer prep + Ring WHEP POST immediately in parallel with WindowManager
+                // overlay inflation so UI setup (~80-200 ms) is completely off the critical path.
+                // (prepareOffer / startWhep / applyAnswer each hop internally to their IO/control
+                // dispatchers, while state fields stay safely confined to Main.)
+                val whepDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+                    val offer = freshPrewarm ?: webrtc.prepareOffer(cfg, fastHostOnly = true)
+                    localOfferRef.set(offer)
+                    activeOffer = offer
+                    trial.iceReadyMonoMs = SystemClock.elapsedRealtime()
+
+                    val whepSentAt = SystemClock.elapsedRealtime()
+                    trial.whepSentMonoMs = whepSentAt
+                    val answer = relay.startWhep(deviceId, offer.sdpOffer)
+                    lastUpstreamWarmMonoMs = SystemClock.elapsedRealtime()
+                    localSessionUrlRef.set(answer.sessionUrl)
+                    trial.whepAnswerMonoMs = SystemClock.elapsedRealtime()
+                    trial.ringServerRttMs = answer.ringRttMs
+                    activeSessionUrl = answer.sessionUrl
+                    activeSessionStartedMonoMs = whepSentAt
+
+                    webrtc.applyAnswer(offer, answer.sdpAnswer, cfg.stripTwcc)
+                    offer
+                }
+
                 val renderer = overlayManager.showOverlay(
                     cfg = cfg,
                     eglContext = webrtc.eglBase.eglBaseContext,
@@ -390,20 +459,7 @@ class DoorbellOverlayService : Service() {
                     }
                 }
 
-                val offer = freshPrewarm ?: webrtc.prepareOffer(cfg)
-                localOffer = offer
-                activeOffer = offer
-                trial.iceReadyMonoMs = SystemClock.elapsedRealtime()
-
-                trial.whepSentMonoMs = SystemClock.elapsedRealtime()
-                val answer = relay.startWhep(deviceId, offer.sdpOffer)
-                localSessionUrl = answer.sessionUrl
-                trial.whepAnswerMonoMs = SystemClock.elapsedRealtime()
-                trial.ringServerRttMs = answer.ringRttMs
-                activeSessionUrl = answer.sessionUrl
-                activeSessionStartedMonoMs = trial.whepSentMonoMs ?: SystemClock.elapsedRealtime()
-
-                webrtc.applyAnswer(offer, answer.sdpAnswer, cfg.stripTwcc)
+                val offer = whepDeferred.await()
 
                 // Bind remote AudioTrack as soon as it arrives (stays muted unless user toggled audio ON)
                 if (cfg.includeAudioTransceiver) {
@@ -478,6 +534,8 @@ class DoorbellOverlayService : Service() {
                     }
                 }
             } catch (ex: Throwable) {
+                val localOffer = localOfferRef.get()
+                val localSessionUrl = localSessionUrlRef.get()
                 if (ex is kotlinx.coroutines.CancellationException &&
                     ex !is kotlinx.coroutines.TimeoutCancellationException
                 ) {
@@ -486,9 +544,8 @@ class DoorbellOverlayService : Service() {
                     if (localOffer != null && activeOffer !== localOffer) {
                         webrtc.closeOffer(localOffer)
                     }
-                    val orphanUrl = localSessionUrl
-                    if (orphanUrl != null && activeSessionUrl != orphanUrl) {
-                        scope.launch { relay.stopWhep(orphanUrl) }
+                    if (localSessionUrl != null && activeSessionUrl != localSessionUrl) {
+                        scope.launch { relay.stopWhep(localSessionUrl) }
                     }
                     throw ex
                 }
@@ -882,6 +939,8 @@ class DoorbellOverlayService : Service() {
         /** ...or after waiting this long. */
         private const val SWAP_MAX_SETTLE_WAIT_MS = 4_000L
         private const val SWAP_POLL_MS = 40L
+        private const val UPSTREAM_WARM_INTERVAL_MS = 50_000L
+        private const val UPSTREAM_WARM_POLL_MS = 10_000L
         const val ACTION_TEST_TRIGGER = "com.builtbymac.ringshield.ACTION_TEST_TRIGGER"
         const val ACTION_SHOW_DOORBELL = "com.builtbymac.ringshield.ACTION_SHOW_DOORBELL"
         const val ACTION_SHOW_FULLSCREEN = "com.builtbymac.ringshield.ACTION_SHOW_FULLSCREEN"

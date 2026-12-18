@@ -84,6 +84,29 @@ export class RingAuthManager {
     }
   }
 
+  /**
+   * Keeps an HTTP/1.1 TLS 1.3 socket pooled to `api.amazonvision.com` so cold WHEP POSTs
+   * skip the ~500-600 ms DNS+TCP+TLS handshake without waking the doorbell camera.
+   */
+  async warmUpstreamTls(): Promise<void> {
+    if (this.mode === 'unconfigured') return
+    try {
+      const token = await this.getAccessToken()
+      const res = await undiciFetch(`${RING_API_BASE}/v1/devices`, {
+        method: 'GET',
+        headers: {
+          'User-Agent': 'ShieldDoorbellOverlay/0.1.0',
+          Hardware_Id: '9f8e7d6c-5b4a-4321-9876-543210fedcba',
+          Authorization: `Bearer ${token}`,
+        },
+        dispatcher: upstreamAgent,
+      })
+      await res.body?.cancel().catch(() => {})
+    } catch {
+      // Non-fatal; next WHEP request will dial normally.
+    }
+  }
+
   stop(): void {
     if (this.renewTimer) {
       clearTimeout(this.renewTimer)

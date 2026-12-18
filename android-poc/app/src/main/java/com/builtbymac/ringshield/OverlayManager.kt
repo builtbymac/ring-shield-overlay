@@ -141,7 +141,9 @@ class OverlayManager(private val context: Context) {
     private var isPipHovered: Boolean = false
     private var pipFocusTarget: PipFocusTarget = PipFocusTarget.CARD
     private var fsFocusTarget: FullscreenFocusTarget = FullscreenFocusTarget.DISMISS_BTN
-    private var isHiding: Boolean = false
+    @Volatile
+    var isHiding: Boolean = false
+        private set
 
     fun canDrawOverlays(): Boolean = runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
 

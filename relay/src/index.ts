@@ -166,6 +166,10 @@ async function main(): Promise<void> {
         }
 
         const delivered = hub.broadcastEvent(event)
+        if (/motion|person/i.test(event.event_type)) {
+          // Pre-warm the TLS socket to api.amazonvision.com right as someone approaches
+          void auth.warmUpstreamTls()
+        }
         console.log(
           `[webhook] type=${event.event_type} device=${event.device_id} delivered=${delivered} raw_keys=${Object.keys(parsed).join(',')}`,
         )
@@ -253,6 +257,10 @@ async function main(): Promise<void> {
           cfg.defaultDeviceId,
         )
         const delivered = hub.broadcastEvent(event)
+        if (/motion|person/i.test(event.event_type)) {
+          // Pre-warm the TLS socket to api.amazonvision.com right as someone approaches
+          void auth.warmUpstreamTls()
+        }
         console.log(`[test] Triggered ${event.event_type} for device=${event.device_id} -> ${delivered} client(s)`)
         sendJson(res, 200, { ok: true, event, delivered })
         return

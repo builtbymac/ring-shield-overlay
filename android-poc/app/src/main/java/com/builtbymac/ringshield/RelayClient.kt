@@ -118,7 +118,6 @@ class RelayClient(
         for (attempt in 1..2) {
             val reqBuilder = Request.Builder()
                 .url("${cfg.relayUrl}/api/whep/start")
-                .header("Connection", "close")
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             cfg.lanToken?.let { reqBuilder.header("Authorization", "Bearer $it") }
 
@@ -173,6 +172,22 @@ class RelayClient(
         runCatching {
             http.newCall(reqBuilder.build()).execute().use { /* per-package PLAY_AUDIO mute */ }
         }.onFailure { Log.w(TAG, "setAppAudioMute failed: ${it.message}") }
+    }
+
+    /**
+     * Lightweight keep-alive probe through the Pi relay to keep its upstream TCP+TLS 1.3 socket
+     * to `api.amazonvision.com` hot (~500-600 ms faster cold WHEP POST, zero Ring camera wake).
+     */
+    suspend fun warmUpstreamTls(): Boolean = withContext(Dispatchers.IO) {
+        val reqBuilder = Request.Builder()
+            .url("${cfg.relayUrl}/api/devices")
+            .get()
+        cfg.lanToken?.let { reqBuilder.header("Authorization", "Bearer $it") }
+        runCatching {
+            http.newCall(reqBuilder.build()).execute().use { res ->
+                res.isSuccessful
+            }
+        }.getOrDefault(false)
     }
 
     suspend fun downloadThumbnailBytes(url: String): ByteArray? = withContext(Dispatchers.IO) {

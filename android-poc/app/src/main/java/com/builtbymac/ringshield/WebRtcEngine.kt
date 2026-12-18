@@ -116,13 +116,18 @@ class WebRtcEngine(
 
     /**
      * Creates a PeerConnection, generates an SDP offer, and performs bounded fast ICE
-     * gathering (resolves early once a server-reflexive `srflx` candidate is gathered,
-     * or at `iceGatherBudgetMs`, rather than waiting 3 seconds for ICE completion).
+     * gathering.
+     *
+     * When [fastHostOnly] is true (cold doorbell press / Alexa command with no prewarm ready),
+     * resolves immediately on the first IPv4 `host` candidate (~30 ms instead of ~450 ms STUN wait):
+     * Ring's WHEP servers sit on public AWS IPs and learn our NAT mapping via `prflx` on the first
+     * outbound STUN binding packet. Background pre-warming keeps [fastHostOnly] = false so full
+     * `srflx` candidates are gathered off the critical path.
      */
-    suspend fun prepareOffer(cfg: PocConfig): PrewarmedOffer =
-        withContext(controlDispatcher) { prepareOfferOnControlThread(cfg) }
+    suspend fun prepareOffer(cfg: PocConfig, fastHostOnly: Boolean = false): PrewarmedOffer =
+        withContext(controlDispatcher) { prepareOfferOnControlThread(cfg, fastHostOnly) }
 
-    private suspend fun prepareOfferOnControlThread(cfg: PocConfig): PrewarmedOffer {
+    private suspend fun prepareOfferOnControlThread(cfg: PocConfig, fastHostOnly: Boolean): PrewarmedOffer {
         val videoTrackDeferred = CompletableDeferred<VideoTrack>()
         val audioTrackDeferred = CompletableDeferred<AudioTrack>()
         val iceConnectedDeferred = CompletableDeferred<Long>()
@@ -146,7 +151,9 @@ class WebRtcEngine(
             object : PeerConnection.Observer {
                 override fun onIceCandidate(candidate: IceCandidate) {
                     Log.d(TAG, "Gathered ICE candidate: ${candidate.sdp}")
-                    if (candidate.sdp.contains(" typ srflx ")) {
+                    if (fastHostOnly && candidate.sdp.contains(" typ host ") && !candidate.sdp.contains(":")) {
+                        srflxOrComplete.complete(Unit)
+                    } else if (candidate.sdp.contains(" typ srflx ")) {
                         if (srflxCount.incrementAndGet() >= expectedSrflx) {
                             srflxOrComplete.complete(Unit)
                         }
@@ -211,13 +218,14 @@ class WebRtcEngine(
         val offer = createOfferSuspend(pc)
         setLocalDescriptionSuspend(pc, offer)
 
-        // Wait for ICE gathering to finish (bounded by iceGatherBudgetMs) so all host + srflx
-        // candidates are embedded in the single WHEP POST offer.
-        withTimeoutOrNull(cfg.iceGatherBudgetMs) { srflxOrComplete.await() }
+        // Wait for ICE gathering to finish (bounded by gatherBudgetMs) so local candidates are
+        // embedded in the single WHEP POST offer.
+        val gatherBudgetMs = if (fastHostOnly) minOf(cfg.iceGatherBudgetMs, 180L) else cfg.iceGatherBudgetMs
+        withTimeoutOrNull(gatherBudgetMs) { srflxOrComplete.await() }
 
         val gatheredSdp = pc.localDescription?.description ?: offer.description
         val candCount = gatheredSdp.lineSequence().count { it.startsWith("a=candidate:") }
-        Log.i(TAG, "Offer ready with $candCount ICE candidate(s)")
+        Log.i(TAG, "Offer ready with $candCount ICE candidate(s) (fastHostOnly=$fastHostOnly)")
         val finalSdp = if (cfg.stripTwcc) stripTwccFromSdp(gatheredSdp) else gatheredSdp
         return PrewarmedOffer(
             peerConnection = pc,
